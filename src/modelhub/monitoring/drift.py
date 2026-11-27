@@ -1,7 +1,7 @@
 """Data-drift check: Population Stability Index of logged inputs vs. the training profile.
 
 Run as a scheduled job (`modelhub drift --model car-price`); results go to the
-drift_reports table, the API (/models/{name}/drift) and the Prometheus gauge.
+drift_reports table and are served at /models/{name}/drift (shown in the web monitoring view).
 Rule of thumb: PSI < 0.1 stable, 0.1-0.2 moderate shift, > 0.2 significant shift.
 """
 

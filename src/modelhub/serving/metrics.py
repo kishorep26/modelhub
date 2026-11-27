@@ -30,4 +30,3 @@ PREDICTION_VALUE = Histogram(
 )
 RATE_LIMITED = Counter("modelhub_rate_limited_total", "Requests rejected by the rate limiter")
 MODELS_LOADED = Gauge("modelhub_models_loaded", "Model versions resident in memory")
-DRIFT_PSI = Gauge("modelhub_feature_drift_psi", "Latest PSI per feature", ["model", "feature"])

@@ -45,6 +45,13 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("list", help="list models, versions and aliases")
 
+    b = sub.add_parser(
+        "bootstrap",
+        help="idempotent: train+register+promote any config whose model has no usable "
+        "production version (used by docker-compose and the Fly.io start script)",
+    )
+    b.add_argument("configs", nargs="+")
+
     d = sub.add_parser("drift", help="run the data-drift check over logged predictions")
     d.add_argument("--model", required=True)
     d.add_argument("--hours", type=int, default=24)
@@ -85,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     db, reg = _registry()
+    if args.cmd == "bootstrap":
+        return _bootstrap(reg, args.configs)
     if args.cmd == "promote":
         reg.set_alias(args.model, args.alias, args.version, actor="cli")
         print(f"{args.model}@{args.alias} -> v{args.version}")
@@ -100,6 +109,26 @@ def main(argv: list[str] | None = None) -> int:
         r = run_drift_check(db, reg, args.model, args.hours)
         print(json.dumps({"n_samples": r.n_samples, "drifted": r.drifted,
                           "features": r.features}, indent=2))  # fmt: skip
+    return 0
+
+
+def _bootstrap(reg: Registry, configs: list[str]) -> int:
+    from modelhub.registry import NotFound
+    from modelhub.storage import IntegrityError
+    from modelhub.training.common import load_config
+    from modelhub.training.runner import run
+
+    log = logging.getLogger("modelhub.bootstrap")
+    for cfg_path in configs:
+        name = load_config(cfg_path)["model_name"]
+        try:
+            info = reg.get_version(name, "production")
+            reg.store.verify(info.artifact_uri, info.artifact_sha256)
+            log.info("%s@production -> v%d present and verified; skipping", name, info.version)
+            continue
+        except (NotFound, FileNotFoundError, IntegrityError) as e:
+            log.info("%s needs training: %s", name, e)
+        run(cfg_path, out_root=get_settings().artifact_root, registry=reg, alias="production")
     return 0
 
 

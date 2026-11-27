@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_USER: modelhub
+          POSTGRES_PASSWORD: modelhub
+          POSTGRES_DB: modelhub_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U modelhub" --health-interval 5s --health-retries 20
+    env:
+      MODELHUB_TEST_DATABASE_URL: postgresql+psycopg://modelhub:modelhub@localhost:5432/modelhub_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install
+        run: pip install -c requirements.lock -e ".[dev]"
+      - name: Lint
+        run: ruff check . && ruff format --check .
+      - name: Typecheck
+        run: mypy
+      - name: Train both models and enforce the metric gate
+        # Fails the build if a metric drops below its floor or regresses vs
+        # configs/reference_metrics.json beyond tolerance (see src/modelhub/training/gate.py).
+        run: |
+          python -W error -m modelhub.cli train configs/car_price.yaml configs/school_recommender.yaml \
+            --out "$RUNNER_TEMP/runs"
+      - name: Tests (unit + integration against Postgres)
+        run: pytest -q --cov=modelhub --cov-report=term
+      - name: Dependency audit
+        run: pip-audit -r requirements.lock --strict
+      - uses: actions/upload-artifact@v7
+        with:
+          name: training-metrics
+          path: ${{ runner.temp }}/runs/runs/*/metrics.json
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm audit --audit-level=low

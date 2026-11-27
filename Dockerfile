@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+# ---- build: resolve + install pinned deps into a venv ----
+FROM python:3.15-slim AS build
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+RUN python -m venv /venv
+COPY requirements.lock pyproject.toml ./
+COPY src ./src
+# requirements.lock pins every transitive version; only runtime deps are installed.
+RUN /venv/bin/pip install -c requirements.lock .
+
+# ---- runtime ----
+FROM python:3.15-slim
+ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    MODELHUB_ARTIFACT_ROOT=/data/artifacts
+RUN useradd --create-home --uid 10001 modelhub && mkdir -p /data/artifacts \
+    && chown -R modelhub /data
+WORKDIR /app
+COPY --from=build /venv /venv
+COPY configs ./configs
+COPY data ./data
+COPY deploy/start.sh ./start.sh
+USER modelhub
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=60s \
+  CMD python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/healthz',timeout=2)"
+CMD ["./start.sh"]

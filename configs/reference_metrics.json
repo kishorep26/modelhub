@@ -1,1 +1,13 @@
-{}
+{
+  "car-price": {
+    "test_r2": 0.9382,
+    "cv_r2_mean": 0.9044,
+    "test_mae": 1152.5122,
+    "test_mae_vs_dummy_ratio": 0.2785
+  },
+  "school-recommender": {
+    "grade_agreement_at_k": 0.6545,
+    "level_jaccard_at_k": 0.9517,
+    "grade_agreement_lift_vs_random": 1.7349
+  }
+}
