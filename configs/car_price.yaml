@@ -1,0 +1,28 @@
+# Training config for the car-price tenant (UCI Automobile dataset, 205 rows).
+model_name: car-price
+flavor: car_price_rf
+task: regression
+description: >
+  Predicts the 1985 list price (USD) of a car from 25 specs (UCI Automobile data).
+data:
+  path: data/automobile_raw.csv
+  na_values: ["?"]
+seed: 42
+split:
+  test_size: 0.2
+cv_folds: 5
+model:
+  n_estimators: 300
+  max_depth: 12
+  min_samples_leaf: 1
+  max_features: 0.5
+explain:
+  permutation_repeats: 10
+gate:
+  # Absolute floors evaluated on the held-out test split.
+  min:
+    test_r2: 0.80
+    cv_r2_mean: 0.75
+  max:
+    test_mae: 2500
+    test_mae_vs_dummy_ratio: 0.5   # must beat predict-the-median by >= 2x on MAE

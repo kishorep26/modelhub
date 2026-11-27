@@ -1,0 +1,60 @@
+# Training config for the school-similarity tenant (220 Phoenix-area schools).
+model_name: school-recommender
+flavor: school_knn
+task: recommendation
+description: >
+  Content-based "schools like this one" recommender over 220 Phoenix-area schools
+  (standardised academic, demographic and expenditure features, k-nearest neighbours).
+data:
+  path: data/phoenix_schools.csv
+seed: 42
+cv_folds: 5
+k: 5
+model:
+  metric: euclidean
+features:
+  - elementary_school
+  - intermediate_school
+  - middle_school
+  - high_school
+  - school_grade
+  - title_i_status
+  - total_students
+  - african_american_percent
+  - hispanic_percent
+  - white_percent
+  - multiple_race_percent
+  - asian_percent
+  - proficiency_pts
+  - Grad_Rate_pts
+  - Dropout_rate
+  - CCRI_points
+  - promotion_rate
+  - No_of_students_adv_placement_course
+  - Students_with_Chronic_Absenteeism
+  - crime_rate
+  - total_students_bullied
+  - total_per_pupil_expenditure
+# Placeholder values found in the coursework CSV (not real measurements): e.g. 83/220
+# schools have exactly 10028.44 per-pupil expenditure and 48-82 have exactly 10.0 in
+# several demographic % columns. They are treated as missing and median-imputed using
+# training-fold statistics only. native_american_percent (133/220 == 10.0) and
+# pacific_islander_percent (139/220) were dropped outright.
+sentinels:
+  total_per_pupil_expenditure: 10028.44
+  african_american_percent: 10.0
+  multiple_race_percent: 10.0
+  asian_percent: 10.0
+# log1p before scaling: these are heavy-tailed counts/dollars (max >> 75th percentile)
+log_features:
+  - total_students
+  - No_of_students_adv_placement_course
+  - Students_with_Chronic_Absenteeism
+  - crime_rate
+  - total_students_bullied
+  - total_per_pupil_expenditure
+gate:
+  min:
+    grade_agreement_at_k: 0.45
+    level_jaccard_at_k: 0.75
+    grade_agreement_lift_vs_random: 1.15   # >= 15% better than random recommendations
