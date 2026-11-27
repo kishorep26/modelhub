@@ -13,15 +13,26 @@ from modelhub.db import Database
 from modelhub.registry import Registry
 from modelhub.storage import LocalArtifactStore
 
+_open_dbs: list[Database] = []
+
 
 def _registry() -> tuple[Database, Registry]:
     s = get_settings()
     db = Database(s.database_url)
+    _open_dbs.append(db)
     db.create_all()
     return db, Registry(db, LocalArtifactStore(s.artifact_root))
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    finally:
+        while _open_dbs:  # close pooled connections before interpreter shutdown
+            _open_dbs.pop().engine.dispose()
+
+
+def _main(argv: list[str] | None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser(prog="modelhub")
     sub = p.add_subparsers(dest="cmd", required=True)

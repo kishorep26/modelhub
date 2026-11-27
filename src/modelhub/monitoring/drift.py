@@ -3,6 +3,11 @@
 Run as a scheduled job (`modelhub drift --model car-price`); results go to the
 drift_reports table and are served at /models/{name}/drift (shown in the web monitoring view).
 Rule of thumb: PSI < 0.1 stable, 0.1-0.2 moderate shift, > 0.2 significant shift.
+
+PSI is biased upward for small samples (roughly (bins - 1) / n even with no drift), so a
+feature is only flagged when its PSI exceeds BOTH the rule-of-thumb threshold and the 99th
+percentile of PSI under "no drift", simulated by drawing n samples from the training
+proportions. Without this, 30-50 perfectly in-distribution requests get flagged.
 """
 
 from __future__ import annotations
@@ -19,6 +24,8 @@ from modelhub.registry import Registry
 EPS = 1e-4
 PSI_WARN, PSI_DRIFT = 0.1, 0.2
 MIN_SAMPLES = 30
+NULL_SIMULATIONS = 500
+NULL_QUANTILE = 0.99
 
 
 def psi(expected: np.ndarray, actual: np.ndarray) -> float:
@@ -27,19 +34,37 @@ def psi(expected: np.ndarray, actual: np.ndarray) -> float:
     return float(np.sum((a - e) * np.log(a / e)))
 
 
-def numeric_psi(ref: dict[str, Any], values: np.ndarray) -> float:
+def null_threshold(expected: np.ndarray, n: int, seed: int = 0) -> float:
+    """PSI value exceeded only (1 - NULL_QUANTILE) of the time when there is no drift."""
+    rng = np.random.default_rng(seed)
+    p = np.asarray(expected, dtype=float)
+    p = p / p.sum()
+    draws = rng.multinomial(n, p, size=NULL_SIMULATIONS) / n
+    scores = [psi(p, d) for d in draws]
+    return float(np.quantile(scores, NULL_QUANTILE))
+
+
+def _numeric_props(ref: dict[str, Any], values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     edges = np.asarray(ref["edges"], dtype=float)
     inner = edges[1:-1]  # outer bins are open-ended so out-of-range values still count
     counts = np.bincount(np.searchsorted(inner, values, side="right"), minlength=len(edges) - 1)
-    return psi(np.asarray(ref["proportions"]), counts / float(max(1, int(counts.sum()))))
+    return np.asarray(ref["proportions"]), counts / float(max(1, int(counts.sum())))
 
 
-def categorical_psi(ref: dict[str, float], values: list[str]) -> float:
+def _categorical_props(ref: dict[str, float], values: list[str]) -> tuple[np.ndarray, np.ndarray]:
     cats = sorted(set(ref) | set(values))
     n = max(1, len(values))
     actual = np.array([values.count(c) / n for c in cats])
     expected = np.array([ref.get(c, 0.0) for c in cats])
-    return psi(expected, actual)
+    return expected, actual
+
+
+def numeric_psi(ref: dict[str, Any], values: np.ndarray) -> float:
+    return psi(*_numeric_props(ref, values))
+
+
+def categorical_psi(ref: dict[str, float], values: list[str]) -> float:
+    return psi(*_categorical_props(ref, values))
 
 
 def run_drift_check(
@@ -67,16 +92,25 @@ def run_drift_check(
             vals = np.array([r[col] for r in rows if r.get(col) is not None], dtype=float)
             if len(vals) < MIN_SAMPLES:
                 continue
-            score = numeric_psi(ref, vals)
-            features[col] = {"psi": round(score, 4), "live_mean": float(vals.mean()),
-                             "train_mean": ref["mean"]}  # fmt: skip
+            expected, actual = _numeric_props(ref, vals)
+            features[col] = {
+                "psi": round(psi(expected, actual), 4),
+                "threshold": round(max(PSI_DRIFT, null_threshold(expected, len(vals))), 4),
+                "live_mean": float(vals.mean()),
+                "train_mean": ref["mean"],
+            }
         for col, ref in profile.get("categorical", {}).items():
             cvals = [str(r[col]) for r in rows if r.get(col) is not None]
             if len(cvals) >= MIN_SAMPLES:
-                features[col] = {"psi": round(categorical_psi(ref, cvals), 4)}
+                expected, actual = _categorical_props(ref, cvals)
+                features[col] = {
+                    "psi": round(psi(expected, actual), 4),
+                    "threshold": round(max(PSI_DRIFT, null_threshold(expected, len(cvals))), 4),
+                }
         for col, f in features.items():
+            warn_at = max(PSI_WARN, 0.75 * f["threshold"])
             f["status"] = (
-                "drift" if f["psi"] > PSI_DRIFT else "warn" if f["psi"] > PSI_WARN else "ok"
+                "drift" if f["psi"] > f["threshold"] else "warn" if f["psi"] > warn_at else "ok"
             )
             if f["status"] == "drift":
                 drifted.append(col)
