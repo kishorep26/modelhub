@@ -47,3 +47,24 @@ def test_token_bucket_limits_and_refills() -> None:
     assert limiter.acquire("other")[0], "buckets are per key"
     time.sleep(0.15)
     assert limiter.acquire("k")[0]
+
+
+def test_alias_resolution_is_cached_until_invalidated() -> None:
+    from modelhub.serving.model_cache import ModelCache
+
+    class FakeRegistry:
+        calls = 0
+        version = 1
+
+        def resolve(self, name: str, ref: str) -> int:
+            self.calls += 1
+            return self.version
+
+    reg = FakeRegistry()
+    cache = ModelCache(reg, alias_ttl_seconds=60)  # type: ignore[arg-type]
+    assert cache.resolve("m", "production") == 1
+    reg.version = 2
+    assert cache.resolve("m", "production") == 1 and reg.calls == 1  # served from cache
+    assert cache.resolve("m", "7") == 7 and reg.calls == 1  # numbers never hit the DB
+    cache.invalidate_alias("m", "production")
+    assert cache.resolve("m", "production") == 2

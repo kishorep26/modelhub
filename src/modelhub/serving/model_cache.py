@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -23,16 +24,41 @@ class Served:
 
 
 class ModelCache:
-    def __init__(self, registry: Registry, max_entries: int = 8) -> None:
+    def __init__(
+        self, registry: Registry, max_entries: int = 8, alias_ttl_seconds: float = 5.0
+    ) -> None:
         self.registry = registry
         self.max_entries = max_entries
+        self.alias_ttl = alias_ttl_seconds
         self._cache: OrderedDict[tuple[str, int], Served] = OrderedDict()
+        self._aliases: dict[tuple[str, str], tuple[int, float]] = {}
         self._lock = threading.Lock()
 
-    def get(self, model_name: str, ref: str | int) -> Served:
-        # Alias -> version is resolved on every call (one indexed PK lookup), so a promote
-        # or rollback takes effect on the next request with no restart.
+    def resolve(self, model_name: str, ref: str | int) -> int:
+        """Alias -> version, cached for a few seconds.
+
+        Promote/rollback through this process invalidates immediately; other replicas pick
+        the change up within `alias_ttl` seconds. The cache also means a scale-to-zero
+        Postgres is not touched on every prediction.
+        """
+        if isinstance(ref, int) or ref.isdigit():
+            return int(ref)
+        key, now = (model_name, ref), time.monotonic()
+        with self._lock:
+            hit = self._aliases.get(key)
+        if hit and hit[1] > now:
+            return hit[0]
         version = self.registry.resolve(model_name, ref)
+        with self._lock:
+            self._aliases[key] = (version, now + self.alias_ttl)
+        return version
+
+    def invalidate_alias(self, model_name: str, alias: str) -> None:
+        with self._lock:
+            self._aliases.pop((model_name, alias), None)
+
+    def get(self, model_name: str, ref: str | int) -> Served:
+        version = self.resolve(model_name, ref)
         key = (model_name, version)
         with self._lock:
             if key in self._cache:

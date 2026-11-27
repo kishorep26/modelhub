@@ -46,7 +46,7 @@ class State:
         self.settings = settings
         self.db = Database(settings.database_url)
         self.registry = Registry(self.db, LocalArtifactStore(settings.artifact_root))
-        self.cache = ModelCache(self.registry)
+        self.cache = ModelCache(self.registry, alias_ttl_seconds=settings.alias_cache_seconds)
         self.keys = KeyStore(self.db)
         self.limiter = RateLimiter(settings.rate_limit_per_minute, settings.rate_limit_burst)
         self.ready = False
@@ -237,6 +237,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, str(e)) from e
         except RegistryError as e:
             raise HTTPException(400, str(e)) from e
+        state.cache.invalidate_alias(name, alias)
         state.cache.get(name, alias)  # pre-load so the switch is instant for callers
         return {"model_name": name, "alias": alias, "version": body.version}
 
@@ -248,6 +249,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, str(e)) from e
         except RegistryError as e:
             raise HTTPException(409, str(e)) from e
+        state.cache.invalidate_alias(name, alias)
         return {"model_name": name, "alias": alias, "version": version}
 
     # ---------------- prediction ----------------

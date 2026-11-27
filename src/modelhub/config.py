@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 120
     rate_limit_burst: int = 30
     max_batch_size: int = 256
+    alias_cache_seconds: float = 5.0
 
     # Aliases whose models are loaded eagerly at startup (warm cache => no first-request penalty).
     preload_aliases: list[str] = Field(default_factory=lambda: ["production"])
