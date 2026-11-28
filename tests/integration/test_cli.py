@@ -26,16 +26,28 @@ def test_cli_bootstrap_promote_rollback_drift(
     assert main(["rollback", "school-recommender"]) == 0
     assert main(["list"]) == 0
     assert main(["create-key", "ci-bot", "--role", "predict"]) == 0
+    assert main(["revoke-key", "ci-bot"]) == 0
+    assert main(["revoke-key", "ci-bot"]) == 1  # already gone
+    assert main(["prune-logs", "--days", "30"]) == 0
     assert main(["drift", "--model", "school-recommender"]) == 0
     out = capsys.readouterr().out
     assert "school-recommender@production rolled back to v1" in out
     assert "aliases={'production': 1, 'staging': 2}" in out
     assert "mh_" in out  # generated API key printed once
     assert '"n_samples": 0' in out
+    assert "revoked ci-bot" in out
 
 
 def test_cli_train_fails_on_gate(cli_env: Path, tmp_path: Path) -> None:
     bad = tmp_path / "bad.yaml"
     text = Path("configs/school_recommender.yaml").read_text()
-    bad.write_text(text.replace("grade_agreement_at_k: 0.45", "grade_agreement_at_k: 0.99"))
+    bad.write_text(text.replace("grade_agreement_at_k: 0.52", "grade_agreement_at_k: 0.99"))
     assert main(["train", str(bad), "--out", str(tmp_path / "runs")]) == 1
+
+
+def test_bootstrap_gate_failure_is_reported_not_raised(cli_env: Path, tmp_path: Path) -> None:
+    """Regression: a gate failure during container start-up raised and crash-looped Fly."""
+    bad = tmp_path / "bad.yaml"
+    text = Path("configs/school_recommender.yaml").read_text()
+    bad.write_text(text.replace("grade_agreement_at_k: 0.52", "grade_agreement_at_k: 0.99"))
+    assert main(["bootstrap", str(bad)]) == 1  # exit code signals it; no exception

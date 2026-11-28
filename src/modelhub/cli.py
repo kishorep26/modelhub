@@ -71,6 +71,15 @@ def _main(argv: list[str] | None) -> int:
     k.add_argument("name")
     k.add_argument("--role", default="predict", choices=["admin", "predict"])
 
+    rk = sub.add_parser(
+        "revoke-key",
+        help="delete an API key (running APIs stop accepting it within key_cache_seconds)",
+    )
+    rk.add_argument("name")
+
+    pl = sub.add_parser("prune-logs", help="delete prediction logs older than N days")
+    pl.add_argument("--days", type=int, default=30)
+
     args = p.parse_args(argv)
 
     if args.cmd == "train":
@@ -95,12 +104,19 @@ def _main(argv: list[str] | None) -> int:
                 failed = True
         return 1 if failed else 0
 
-    if args.cmd == "create-key":
+    if args.cmd in ("create-key", "revoke-key"):
         from modelhub.serving.security import KeyStore
 
         db, _ = _registry()
-        print(KeyStore(db).create(args.name, args.role))
-        return 0
+        keys = KeyStore(db, get_settings().key_pepper)
+        if args.cmd == "create-key":
+            print(keys.create(args.name, args.role))
+            return 0
+        if keys.revoke(args.name):
+            print(f"revoked {args.name}")
+            return 0
+        print(f"no key named {args.name}", file=sys.stderr)
+        return 1
 
     db, reg = _registry()
     if args.cmd == "bootstrap":
@@ -114,6 +130,17 @@ def _main(argv: list[str] | None) -> int:
     elif args.cmd == "list":
         for m in reg.list_models():
             print(f"{m['name']} ({m['flavor']}) aliases={m['aliases']} versions={m['n_versions']}")
+    elif args.cmd == "prune-logs":
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import delete
+
+        from modelhub.db import PredictionLog
+
+        cutoff = datetime.now(UTC) - timedelta(days=args.days)
+        with db.session() as s:
+            n = s.execute(delete(PredictionLog).where(PredictionLog.created_at < cutoff))
+        print(f"deleted {getattr(n, 'rowcount', 0)} prediction log rows older than {args.days}d")
     elif args.cmd == "drift":
         from modelhub.monitoring.drift import run_drift_check
 
@@ -124,23 +151,44 @@ def _main(argv: list[str] | None) -> int:
 
 
 def _bootstrap(reg: Registry, configs: list[str]) -> int:
+    """Make sure every config's model has a loadable production version.
+
+    Never raises for a single model: a failed training run or gate is logged and the
+    next model is processed, so a container start script can still bring the API up
+    (serving whatever is loadable) instead of crash-looping. Exit code 1 signals that at
+    least one model has no usable production version.
+    """
     from modelhub.registry import NotFound
-    from modelhub.storage import IntegrityError
+    from modelhub.serving.flavors import FLAVORS
+    from modelhub.serving.model_cache import LOAD_ERRORS
     from modelhub.training.common import load_config
     from modelhub.training.runner import run
 
     log = logging.getLogger("modelhub.bootstrap")
+    ok = True
+    reference = Path("configs/reference_metrics.json")
     for cfg_path in configs:
         name = load_config(cfg_path)["model_name"]
         try:
             info = reg.get_version(name, "production")
-            reg.store.verify(info.artifact_uri, info.artifact_sha256)
-            log.info("%s@production -> v%d present and verified; skipping", name, info.version)
+            data = reg.store.read_verified(info.artifact_uri, info.artifact_sha256)
+            FLAVORS[info.flavor].load(data, info.extra)
+            log.info("%s@production -> v%d verified and loadable; skipping", name, info.version)
             continue
-        except (NotFound, FileNotFoundError, IntegrityError) as e:
+        except (NotFound, *LOAD_ERRORS) as e:
             log.info("%s needs training: %s", name, e)
-        run(cfg_path, out_root=get_settings().artifact_root, registry=reg, alias="production")
-    return 0
+        try:
+            run(
+                cfg_path,
+                out_root=get_settings().artifact_root,
+                registry=reg,
+                alias="production",
+                reference_path=reference if reference.exists() else None,
+            )
+        except Exception:
+            ok = False
+            log.exception("bootstrap could not produce a production version of %s", name)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
