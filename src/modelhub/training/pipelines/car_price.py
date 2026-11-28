@@ -52,11 +52,13 @@ def make_preprocessor(scale: bool) -> ColumnTransformer:
         num_steps.append(("scale", StandardScaler()))
     return ColumnTransformer(
         [
-            ("num", Pipeline(num_steps), list(T.NUMERIC)),
+            # Integer column indices: the model is trained (and served) on the numpy matrix
+            # from T.encode_records, so the serving bundle doesn't need pandas.
+            ("num", Pipeline(num_steps), T.NUM_IDX),
             (
                 "cat",
                 OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-                list(T.CATEGORICAL),
+                T.CAT_IDX,
             ),
         ],
         verbose_feature_names_out=False,
@@ -96,17 +98,20 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
     splitter = GroupShuffleSplit(n_splits=1, test_size=cfg["split"]["test_size"], random_state=seed)
     train_idx, test_idx = next(splitter.split(x, y, groups))
     x_tr, x_te, y_tr, y_te = x.iloc[train_idx], x.iloc[test_idx], y[train_idx], y[test_idx]
+    # Model inputs: the same float matrix the serving flavor builds (no pandas at serving).
+    xm = T.encode_records([{str(k): v for k, v in r.items()} for r in x.to_dict("records")])
+    xm_tr, xm_te = xm[train_idx], xm[test_idx]
 
     models = make_models(cfg, seed)
     cv = GroupKFold(n_splits=cfg["cv_folds"], shuffle=True, random_state=seed)
     metrics: dict[str, float] = {"n_train": len(x_tr), "n_test": len(x_te)}
     for name, model in models.items():
         res = cross_validate(
-            model, x_tr, y_tr, groups=groups[train_idx], cv=cv,
+            model, xm_tr, y_tr, groups=groups[train_idx], cv=cv,
             scoring={"r2": "r2", "mae": "neg_mean_absolute_error"},
         )  # fmt: skip
-        model.fit(x_tr, y_tr)
-        pred = model.predict(x_te)
+        model.fit(xm_tr, y_tr)
+        pred = model.predict(xm_te)
         prefix = "" if name == "random_forest" else f"baseline_{name}_"
         metrics[f"{prefix}cv_r2_mean"] = float(res["test_r2"].mean())
         metrics[f"{prefix}cv_r2_std"] = float(res["test_r2"].std())
@@ -130,8 +135,8 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
             folds = GroupKFold(n_splits=cfg["cv_folds"], shuffle=True, random_state=rep)
             oof = np.empty_like(y, dtype=float)
             for tr_i, te_i in folds.split(x, y, df["make"].to_numpy()):
-                m = clone(models[name]).fit(x.iloc[tr_i], y[tr_i])
-                oof[te_i] = m.predict(x.iloc[te_i])
+                m = clone(models[name]).fit(xm[tr_i], y[tr_i])
+                oof[te_i] = m.predict(xm[te_i])
                 worst = min(worst, float(r2_score(y[te_i], oof[te_i])))
             pooled_r2.append(float(r2_score(y, oof)))
             maes.append(float(mean_absolute_error(y, oof)))
@@ -150,10 +155,10 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
         metrics["test_mae"] / metrics["baseline_dummy_median_test_mae"]
     )
     best = models["random_forest"]
-    metrics["train_r2"] = float(r2_score(y_tr, best.predict(x_tr)))
+    metrics["train_r2"] = float(r2_score(y_tr, best.predict(xm_tr)))
 
     perm = permutation_importance(
-        best, x_te, y_te, n_repeats=cfg["explain"]["permutation_repeats"],
+        best, xm_te, y_te, n_repeats=cfg["explain"]["permutation_repeats"],
         random_state=seed, scoring="neg_mean_absolute_error",
     )  # fmt: skip
     ranked = sorted(
@@ -194,7 +199,7 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
         [T.api_name(c) for c in cat_cols],
     )
     profile["prediction"] = reference_profile(
-        pd.DataFrame({"prediction": best.predict(x_tr)}), ["prediction"], []
+        pd.DataFrame({"prediction": best.predict(xm_tr)}), ["prediction"], []
     )["numeric"]["prediction"]
 
     params = {"seed": seed, "estimator": "RandomForestRegressor", **cfg["model"],

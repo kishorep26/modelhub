@@ -8,11 +8,12 @@ from sklearn.pipeline import Pipeline
 from modelhub.explain import ForestExplainer, grouped_contributions, original_feature_groups
 from modelhub.serving.flavors.base import check_compatibility, safe_loads
 from modelhub.tenants.car_price import (
+    FEATURES,
     CarFeatures,
     CarPrediction,
     FeatureContribution,
     api_name,
-    to_frame,
+    encode_items,
 )
 
 
@@ -30,7 +31,7 @@ class LoadedCarPrice:
         self.allowed = {k: set(v["choices"]) for k, v in spec.items()}
         self.pre = pipeline.named_steps["pre"]
         self.forest = pipeline.named_steps["model"]
-        self.groups = original_feature_groups(self.pre)
+        self.groups = original_feature_groups(self.pre, FEATURES)
         self.explainer = ForestExplainer(self.forest)
 
     def check(self, items: list[Any]) -> list[dict[str, Any]]:
@@ -51,7 +52,7 @@ class LoadedCarPrice:
         return errors
 
     def predict(self, items: list[Any], explain: bool) -> list[BaseModel]:
-        frame = to_frame(items)
+        frame = encode_items(items)
         preds = self.pipeline.predict(frame)
         if not explain:
             return [CarPrediction(predicted_price=round(float(p), 2)) for p in preds]

@@ -10,11 +10,9 @@ dependencies = [
   "pydantic-settings>=2.16.3",
   "sqlalchemy>=2.1.9",
   "psycopg[binary]>=3.3.9",
-  "pandas>=3.1.1",
   "numpy>=2.5.5",
   "scikit-learn>=1.9.1",
   "skops>=0.16.0",
-  "pandera>=0.36.0",
   "pyyaml>=6.0.4",
   "prometheus-client>=0.26.0",
   "opentelemetry-sdk>=1.45.2",
@@ -23,7 +21,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2.0", "pytest-cov>=7.1.0", "httpx2>=2.16.2", "ruff>=0.17.6", "mypy>=2.4.1", "types-PyYAML>=6.0.12.20261122", "pip-audit>=2.10.1", "pandas-stubs>=3.1.0.261029"]
+# Training only (never installed in the Vercel function bundle: pandas alone is ~80 MB).
+train = ["pandas>=3.1.1", "pandera>=0.36.0"]
+dev = ["modelhub[train]", "pytest>=9.2.0", "pytest-cov>=7.1.0", "httpx2>=2.16.2", "ruff>=0.17.6", "mypy>=2.4.1", "types-PyYAML>=6.0.12.20261122", "pip-audit>=2.10.1", "pandas-stubs>=3.1.0.261029"]
 
 [project.scripts]
 modelhub = "modelhub.cli:main"

@@ -46,7 +46,7 @@ def git_sha() -> str:
             ["git", "status", "--porcelain"], capture_output=True, text=True, check=True
         ).stdout.strip()
         return (sha[:32] + "-dirty") if dirty else sha
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except subprocess.CalledProcessError, FileNotFoundError:
         return "unknown"
 
 

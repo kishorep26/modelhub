@@ -82,6 +82,16 @@ def _main(argv: list[str] | None) -> int:
 
     args = p.parse_args(argv)
 
+    if args.cmd in ("train", "bootstrap"):
+        try:
+            import pandas  # noqa: F401
+            import pandera  # noqa: F401
+        except ImportError:
+            print(
+                "training needs the [train] extra: pip install 'modelhub[train]'", file=sys.stderr
+            )
+            return 2
+
     if args.cmd == "train":
         from modelhub.training.runner import GateFailed, run
 

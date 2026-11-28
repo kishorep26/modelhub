@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal, get_args, get_type_hints
 
-import pandas as pd
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 WORD_TO_NUM = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "eight": 8, "twelve": 12}
@@ -96,14 +96,44 @@ class CarPrediction(BaseModel):
     contributions: list[FeatureContribution] | None = None
 
 
-def to_frame(items: list[CarFeatures]) -> pd.DataFrame:
-    rows = []
-    for it in items:
-        d = it.model_dump()
-        rows.append({col: d[api] for col, api in {**NUMERIC, **CATEGORICAL}.items()})
-    df = pd.DataFrame(rows, columns=FEATURES)
-    df[list(NUMERIC)] = df[list(NUMERIC)].astype(float)
-    return df
+# --- model input encoding (numpy only: pandas is not installed in the serving bundle) ---
+NUM_IDX = list(range(len(NUMERIC)))
+CAT_IDX = list(range(len(NUMERIC), len(FEATURES)))
+
+
+def _vocab() -> dict[str, list[str]]:
+    """Fixed string -> integer code per categorical column, from the schema's Literals
+    (sorted, so one-hot columns come out in the same order as encoding the strings)."""
+    hints = get_type_hints(CarFeatures)
+    return {col: sorted(get_args(hints[api])) for col, api in CATEGORICAL.items()}
+
+
+VOCAB = _vocab()
+_CODES = {col: {v: float(i) for i, v in enumerate(vals)} for col, vals in VOCAB.items()}
+
+
+def encode_records(records: list[dict[str, Any]]) -> np.ndarray:
+    """Dataset-column records -> float matrix in FEATURES order.
+
+    Numeric columns stay numeric (None/NaN -> NaN, imputed by the pipeline); categorical
+    columns become their code in VOCAB (unknown -> -1, which the one-hot step ignores).
+    """
+    out = np.full((len(records), len(FEATURES)), np.nan)
+    for i, rec in enumerate(records):
+        for j, col in enumerate(NUMERIC):
+            value = rec.get(col)
+            if value is not None:
+                out[i, j] = float(value)
+        for j, col in zip(CAT_IDX, CATEGORICAL, strict=True):
+            out[i, j] = _CODES[col].get(str(rec.get(col)), -1.0)
+    return out
+
+
+def encode_items(items: list[CarFeatures]) -> np.ndarray:
+    names = {**NUMERIC, **CATEGORICAL}
+    return encode_records(
+        [{col: it.model_dump()[api] for col, api in names.items()} for it in items]
+    )
 
 
 def api_name(column: str) -> str:

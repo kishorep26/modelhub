@@ -7,7 +7,7 @@ RUN python -m venv /venv
 COPY requirements.lock pyproject.toml ./
 COPY src ./src
 # requirements.lock pins every transitive version; only runtime deps are installed.
-RUN /venv/bin/pip install -c requirements.lock .
+RUN /venv/bin/pip install -c requirements.lock ".[train]"
 
 # ---- runtime ----
 FROM python:3.14.10-slim

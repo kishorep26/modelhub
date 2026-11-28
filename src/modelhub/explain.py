@@ -65,8 +65,12 @@ def forest_contributions(
     return ForestExplainer(forest).contributions(x_transformed)
 
 
-def original_feature_groups(pre: ColumnTransformer) -> list[tuple[str, list[int]]]:
-    """Map each original input column to its (possibly one-hot expanded) output columns."""
+def original_feature_groups(
+    pre: ColumnTransformer, names: list[str] | None = None
+) -> list[tuple[str, list[int]]]:
+    """Map each original input column to its (possibly one-hot expanded) output columns.
+
+    `names` maps integer column indices (numpy input) back to feature names."""
     groups: list[tuple[str, list[int]]] = []
     for name, transformer, columns in pre.transformers_:
         if name == "remainder" or transformer == "drop":
@@ -78,12 +82,16 @@ def original_feature_groups(pre: ColumnTransformer) -> list[tuple[str, list[int]
         if categories is not None:
             pos = 0
             for col, cats in zip(columns, categories, strict=True):
-                groups.append((col, idx[pos : pos + len(cats)]))
+                groups.append((_name(col, names), idx[pos : pos + len(cats)]))
                 pos += len(cats)
         else:
             for col, i in zip(columns, idx, strict=True):
-                groups.append((col, [i]))
+                groups.append((_name(col, names), [i]))
     return groups
+
+
+def _name(col: Any, names: list[str] | None) -> str:
+    return names[col] if names is not None and isinstance(col, int) else str(col)
 
 
 def grouped_contributions(
