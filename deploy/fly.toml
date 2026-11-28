@@ -10,7 +10,8 @@ primary_region = "lax"   # closest Fly region to Phoenix-area users
   PORT = "8000"
   MODELHUB_ARTIFACT_ROOT = "/data/artifacts"
   MODELHUB_CORS_ORIGINS = '["https://modelhub.example.vercel.app"]'
-  # Secrets (fly secrets set ...): MODELHUB_DATABASE_URL, MODELHUB_BOOTSTRAP_API_KEYS
+  # Secrets (fly secrets set ...): MODELHUB_DATABASE_URL, MODELHUB_BOOTSTRAP_API_KEYS,
+  # MODELHUB_KEY_PEPPER, MODELHUB_METRICS_TOKEN
 
 [[mounts]]
   source = "modelhub_artifacts"
@@ -29,7 +30,9 @@ primary_region = "lax"   # closest Fly region to Phoenix-area users
     hard_limit = 80
 
   [[http_service.checks]]
-    grace_period = "60s"   # first boot trains both models (~15 s) before serving
+    # /readyz is 503 only until startup finishes; a DB outage reports "degraded" with 200
+    # so this single always-on machine isn't pulled while it can still serve from cache.
+    grace_period = "90s"   # first boot trains both models (~30 s) before serving
     interval = "15s"
     timeout = "3s"
     method = "GET"

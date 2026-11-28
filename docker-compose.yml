@@ -10,6 +10,8 @@ x-api-env: &api-env
   MODELHUB_BOOTSTRAP_API_KEYS: ${MODELHUB_BOOTSTRAP_API_KEYS:-web:dev-predict-key-change-me:predict,ops:dev-admin-key-change-me:admin}
   MODELHUB_CORS_ORIGINS: '["http://localhost:3000"]'
   MODELHUB_OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  MODELHUB_METRICS_TOKEN: ${MODELHUB_METRICS_TOKEN:-dev-metrics-token-change-me}
+  MODELHUB_KEY_PEPPER: ${MODELHUB_KEY_PEPPER:-dev-pepper-change-me}
 
 services:
   postgres:
@@ -53,7 +55,9 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.16.0
-    volumes: [./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/metrics_token:/etc/prometheus/metrics_token:ro
     ports: ["9090:9090"]
 
   grafana:

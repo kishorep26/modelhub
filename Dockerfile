@@ -20,7 +20,8 @@ COPY --from=build /venv /venv
 COPY configs ./configs
 COPY data ./data
 COPY deploy/start.sh ./start.sh
-USER modelhub
+# No USER line on purpose: start.sh starts as root only to chown the (root-owned) Fly
+# volume at /data, then drops to uid 10001 with setpriv before running anything else.
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=60s \
   CMD python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/healthz',timeout=2)"

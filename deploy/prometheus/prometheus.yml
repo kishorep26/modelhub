@@ -3,5 +3,8 @@ global:
 scrape_configs:
   - job_name: modelhub-api
     metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/metrics_token   # must match MODELHUB_METRICS_TOKEN
     static_configs:
       - targets: ["api:8000"]
