@@ -15,3 +15,4 @@ web/out/
 web/next-env.d.ts
 web/*.tsbuildinfo
 src/*.egg-info/
+build/
