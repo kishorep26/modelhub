@@ -166,7 +166,7 @@ serves. If bootstrap fails, the API still starts with whatever is loadable.
 ### Local (what I actually ran)
 
 ```bash
-python3.15 -m venv .venv && .venv/bin/pip install -c requirements.lock -e ".[dev]"
+python3.14 -m venv .venv && .venv/bin/pip install -c requirements.lock -e ".[dev]"
 cp .env.example .env                  # point MODELHUB_DATABASE_URL at a Postgres
 .venv/bin/modelhub bootstrap configs/car_price.yaml configs/school_recommender.yaml
 .venv/bin/uvicorn modelhub.serving.main:app --port 8000

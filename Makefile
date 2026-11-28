@@ -2,8 +2,8 @@
 
 PY ?= .venv/bin
 
-install:            ## Python 3.15 venv + pinned deps, and web deps
-	python3.15 -m venv .venv
+install:            ## Python 3.14 venv + pinned deps, and web deps
+	python3.14 -m venv .venv
 	$(PY)/pip install -c requirements.lock -e ".[dev]"
 	cd web && npm ci
 

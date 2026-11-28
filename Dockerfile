@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # ---- build: resolve + install pinned deps into a venv ----
-FROM python:3.15-slim AS build
+FROM python:3.14.10-slim AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
 RUN python -m venv /venv
@@ -10,7 +10,7 @@ COPY src ./src
 RUN /venv/bin/pip install -c requirements.lock .
 
 # ---- runtime ----
-FROM python:3.15-slim
+FROM python:3.14.10-slim
 ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     MODELHUB_ARTIFACT_ROOT=/data/artifacts
 RUN useradd --create-home --uid 10001 modelhub && mkdir -p /data/artifacts \
