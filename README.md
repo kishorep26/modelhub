@@ -40,9 +40,10 @@ flowchart LR
 | Serving | FastAPI: `POST /models/{name}/versions/{version-or-alias}/predict` and `/predict/batch`, a Pydantic v2 schema per model plus per-version checks (e.g. categories unseen in training → 422), `?explain=true`, API keys (HMAC-SHA256 with a server-side pepper, `predict`/`admin` roles, 30 s cache, revocable), per-key token buckets, async prediction logging, `/healthz` + `/readyz`. |
 | Safety | Promote/rollback load and verify the target before the alias moves. A tampered or missing artifact gets a 409 and production keeps serving. Artifacts built with a different scikit-learn minor version or request schema are refused at load. |
 | Resilience | If Postgres goes away, already-resolved aliases and already-verified keys keep working (and are counted). Unknown keys get 503, not 500. `/readyz` reports `degraded` instead of failing. Prediction logs go through a bounded queue that drops (and counts) rows rather than blocking requests. |
-| Ops | Prometheus metrics, a provisioned Grafana dashboard, OpenTelemetry tracing (OTLP/HTTP, Jaeger in compose), drift job, Dockerfile + docker-compose, GitHub Actions CI, Fly.io config. |
+| Ops | Prometheus metrics, a provisioned Grafana dashboard, OpenTelemetry tracing (OTLP/HTTP, Jaeger in compose), drift job (on demand, admin endpoint, daily cron), Alembic migrations, Dockerfile + docker-compose, GitHub Actions CI. |
+| Deployment | Free public demo prepared for Vercel ([docs/deploy.md](docs/deploy.md)): the API as a Python Function (pandas-free serving bundle, ~352 MB of 500 MB), Neon Postgres, a private Vercel Blob store for artifacts, Postgres-backed per-visitor rate limits, daily cron. An always-on Fly.io/Docker path is also configured. Neither is deployed yet. |
 | Web | Next.js 16 + React 19 + Tailwind 4 + TypeScript: model catalog, version comparison, interactive forms for both models with explanations, monitoring view. |
-| Quality | 89 pytest tests (unit + integration; SQLite locally, Postgres in CI), 96% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `pip-audit`, `npm audit`. |
+| Quality | 108 pytest tests (unit + integration; SQLite locally, Postgres 18 for the full run and in CI), 92% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `pip-audit`, `npm audit`. |
 
 ## The two tenants
 
@@ -151,6 +152,13 @@ reasonable, and the `Registry` class is the seam where that change would go.
 
 ## Running it
 
+### Vercel (free public demo)
+
+Exact steps and every environment variable: [docs/deploy.md](docs/deploy.md). In short, there
+are two Vercel projects (API at the repo root, `web/`), plus Neon and a private Blob store.
+`modelhub db upgrade` and `modelhub train … --register --alias production` run from your
+machine against the production database and Blob store. Training never runs on Vercel.
+
 ### Docker (one command; not run on my machine, see Limitations)
 
 ```bash
@@ -166,8 +174,9 @@ serves. If bootstrap fails, the API still starts with whatever is loadable.
 ### Local (what I actually ran)
 
 ```bash
-python3.14 -m venv .venv && .venv/bin/pip install -c requirements.lock -e ".[dev]"
+python3.14 -m venv .venv && .venv/bin/pip install -c requirements.lock -e ".[dev]"   # [dev] includes [train]
 cp .env.example .env                  # point MODELHUB_DATABASE_URL at a Postgres
+.venv/bin/modelhub db upgrade         # optional locally (dev creates tables itself)
 .venv/bin/modelhub bootstrap configs/car_price.yaml configs/school_recommender.yaml
 .venv/bin/uvicorn modelhub.serving.main:app --port 8000
 cd web && npm ci && cp .env.example .env.local && npm run build && npm start
@@ -185,6 +194,7 @@ modelhub drift --model car-price [--hours 24]
 modelhub create-key <name> [--role predict|admin]   # prints the secret once; only an HMAC is stored
 modelhub revoke-key <name>            # running APIs stop accepting it within 30 s
 modelhub prune-logs --days 30         # prediction-log retention
+modelhub db upgrade|current|check     # Alembic migrations (direct/unpooled URL)
 ```
 
 ### API examples
@@ -222,30 +232,54 @@ on predict and 409 on promote/rollback. A database outage without a cached answe
 2. **Train both models with warnings as errors.** Fail if any gated metric is non-finite,
    below its floor, or regresses vs `configs/reference_metrics.json` (R²/agreement: −0.02
    absolute; MAE/ratios: +5% relative).
-3. pytest against a Postgres 18 service, including a concurrent-promote test.
+3. pytest against a Postgres 18 service, including a concurrent-promote test and
+   `alembic upgrade` + `check` (migrations match the models).
 4. `pip-audit`.
 
 A web job runs `npm ci`, ESLint, `tsc`, `next build` and `npm audit`.
 
 ## Hosting
 
-See [docs/hosting.md](docs/hosting.md). In short: Vercel for the web app; the API on Fly.io
-with one always-on machine (`min_machines_running = 1`), models preloaded and `/readyz`
-gating traffic; managed Postgres. Configured in `deploy/fly.toml`, **not deployed**.
+The free demo path is all Vercel ([docs/deploy.md](docs/deploy.md)): Next.js, a Python
+Function serving the API, Neon Postgres, and Vercel Blob. Cold starts are not zero. A new
+instance imports scikit-learn (~1.2 s locally) and fetches the artifacts once. Unlike
+Render's free tier, though, nothing has to boot a container or reinstall packages.
+[docs/hosting.md](docs/hosting.md) compares this with an always-on Fly.io machine (no cold
+starts, a few dollars a month, Prometheus/Grafana), which is also configured. Neither is
+deployed.
 
-## Measured locally (Apple Silicon laptop, Postgres 14, single uvicorn worker)
+## Measured locally (Apple Silicon laptop, single uvicorn worker)
 
+Container-style API (Postgres 14, background log queue, in-process rate limits):
 * Startup to `/readyz` 200 with both production models loaded: **2.9 s**.
 * Warm request latency (curl, end to end): car-price ~15 ms, with `explain=true` ~45–55 ms;
   school-recommender ~3 ms.
 * 100 paced demo requests (`scripts/load_demo_traffic.py`): all 200, client p50 23 ms / p95 63 ms.
 
+Vercel-style simulation (PostgreSQL 18, a venv with only the serving dependencies (no
+pandas), uvicorn `--lifespan off`, `MODELHUB_ENV=prod`, NullPool, DB rate limits, inline logs;
+see docs/deploy.md):
+* Runtime dependency bundle for Linux (manylinux, cp314): **352 MB** without pandas, 436 MB
+  with it (Vercel's limit is 500 MB).
+* `import index` (builds the app): 1.2–1.3 s once bytecode is cached; 12.4 s the very first
+  time.
+* First request on a fresh process (creates keys, resolves aliases, loads both models): 0.29 s.
+  Then car-price ~18 ms and school-recommender ~9 ms, including the Postgres rate-limit check
+  and the inline log write.
+* Through `next start`, both prediction forms' API calls and the monitoring page work. A
+  visitor IP gets 429 after its burst while another IP is unaffected. `/cron/daily` and the
+  admin endpoints refuse requests without credentials, and nothing admin-only is reachable
+  through the web app.
+
 ## Limitations (honest list)
 
+* **Nothing is deployed.** The Vercel setup was simulated locally (see above), not run on
+  Vercel. Real cold starts, Neon wake-ups and Blob latency are unmeasured, and the Blob
+  backend was tested against a fake SDK client, not a real store.
 * **Docker/compose and the Fly start script were not run.** The Docker daemon wasn't
   available on the dev machine. The Dockerfiles, compose file, the root→uid 10001 volume
   `chown` in `deploy/start.sh`, Grafana provisioning and Prometheus config are written but
-  unverified. Everything else was run locally against Postgres 14 and SQLite.
+  unverified. Everything else was run locally against Postgres 14/18 and SQLite.
 * **CI has not run on GitHub** (no remote).
 * **Tiny datasets** (201 cars, 220 schools): metrics carry wide uncertainty. The car test
   set is 39 rows, and generalization to unseen manufacturers is much worse than the
@@ -253,16 +287,17 @@ gating traffic; managed Postgres. Configured in `deploy/fly.toml`, **not deploye
 * **The 1985 car prices are not a useful product prediction**; they are a stand-in tenant.
 * **School recommender quality is only proxy-measured**, and it beats a "typical schools"
   baseline by a modest 17–21%.
-* **Schema management uses `create_all`, not migrations.** Fine for a demo; a real
-  deployment should add Alembic.
-* **Single-node assumptions:** the rate limiter is in-process, and the artifact store is a
-  local filesystem (see docs/hosting.md).
-* **Shared web key:** every visitor of the web app shares the `web` key's rate-limit
-  bucket, so one heavy user can exhaust it. Per-client limits belong at the edge (e.g. a
-  Vercel firewall rule) or in the proxy route; neither is implemented.
+* **Rate limiting:** the Postgres-backed limiter (Vercel) costs a database round trip per
+  prediction and fails open if the database is unreachable. Per-visitor buckets key on the
+  IP Vercel reports, so visitors behind one NAT share a bucket. The in-process limiter
+  (Docker) is per process.
+* **`/metrics` on Vercel is per function instance**: it doesn't aggregate and resets when
+  instances recycle. The DB-backed `/monitoring/summary` is what the demo's monitoring page
+  uses.
 * **Drift job:** controls false alarms, but needs ≥200 logged requests per feature before
   it says anything, and has limited power. A 0.5 SD mean shift at n=200 is caught ~60% of
-  the time in simulation; a 1 SD shift ~100%. It runs on demand; no scheduler is configured.
+  the time in simulation; a 1 SD shift ~100%. It runs on demand, via the admin endpoint, or
+  from the daily Vercel cron.
 * **Prediction logs store full request inputs** (no PII in these datasets). Use
   `modelhub prune-logs` for retention. Validation errors (422) are counted in Prometheus
   but not logged.
@@ -282,10 +317,13 @@ src/modelhub/
   tenants/               per-model feature contracts, Pydantic schemas, schema/runtime fingerprints
   serving/               FastAPI app, flavors, model cache, auth/rate limit, log queue, metrics, tracing
   monitoring/drift.py    PSI drift job
+  migrations/            Alembic environment + versions (0001 initial schema)
   registry.py db.py storage.py explain.py cli.py
+index.py, vercel.json    Vercel Python Function entrypoint + config (API project)
 tests/unit, tests/integration
-web/                     Next.js app
+web/                     Next.js app (separate Vercel project)
 deploy/                  fly.toml, start.sh, prometheus, grafana (dashboard JSON + provisioning)
 scripts/                 replicate_original.py, load_demo_traffic.py
-docs/hosting.md
+docs/deploy.md           Vercel deployment (steps, env vars, limits)
+docs/hosting.md          hosting options compared; Fly.io alternative
 ```
