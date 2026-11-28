@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     JSON,
@@ -22,6 +22,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
+
+if TYPE_CHECKING:
+    from modelhub.config import Settings
 
 # JSONB on Postgres, plain JSON elsewhere (SQLite in unit tests).
 JSONType = JSON().with_variant(JSONB(), "postgresql")
@@ -131,8 +135,24 @@ class DriftReport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class RateLimitBucket(Base):
+    """Token buckets shared by all API instances (rate_limit_backend = "database")."""
+
+    __tablename__ = "rate_limit_buckets"
+
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    tokens: Mapped[float] = mapped_column(Float)
+    updated_at: Mapped[float] = mapped_column(Float, index=True)  # epoch seconds
+
+
 class Database:
-    def __init__(self, url: str, connect_timeout: int = 3, pool_timeout: int = 5) -> None:
+    def __init__(
+        self,
+        url: str,
+        connect_timeout: int = 3,
+        pool_timeout: int = 5,
+        null_pool: bool = False,
+    ) -> None:
         kwargs: dict[str, Any] = {"pool_pre_ping": True}
         if url.startswith("sqlite"):
             kwargs["connect_args"] = {"check_same_thread": False, "timeout": connect_timeout}
@@ -140,7 +160,13 @@ class Database:
             # Fail fast when Postgres is unreachable instead of hanging request threads;
             # callers then fall back to cached state or return 503.
             kwargs["connect_args"] = {"connect_timeout": connect_timeout}
-            kwargs["pool_timeout"] = pool_timeout
+            if null_pool:
+                # Serverless: every checkout opens a connection to Neon's pgbouncer endpoint
+                # and closes it afterwards; nothing is held by a frozen function instance.
+                kwargs["poolclass"] = NullPool
+                kwargs.pop("pool_pre_ping")
+            else:
+                kwargs["pool_timeout"] = pool_timeout
         self.engine: Engine = create_engine(url, **kwargs)
         self._sessionmaker = sessionmaker(self.engine, expire_on_commit=False)
 
@@ -158,3 +184,12 @@ class Database:
             raise
         finally:
             s.close()
+
+
+def make_database(settings: Settings) -> Database:
+    return Database(
+        settings.database_url,
+        connect_timeout=settings.db_connect_timeout_seconds,
+        pool_timeout=settings.db_pool_timeout_seconds,
+        null_pool=settings.db_null_pool,
+    )
