@@ -5,10 +5,11 @@ Shared by the training pipelines and the serving flavors so the two can't drift 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import platform
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 from pydantic import BaseModel
 
@@ -37,8 +38,13 @@ def schema_fingerprint(flavor: str) -> str:
 
 
 def runtime_fingerprint() -> dict[str, str]:
-    """Library versions an artifact was produced with (checked again at load time)."""
-    return {
-        "python": platform.python_version(),
-        **{pkg: version(pkg) for pkg in ("scikit-learn", "numpy", "skops", "pandas")},
-    }
+    """Library versions an artifact was produced with (scikit-learn is checked at load).
+
+    Packages that aren't installed are skipped: pandas exists where models are trained but
+    not in the serving bundle on Vercel.
+    """
+    out = {"python": platform.python_version()}
+    for pkg in ("scikit-learn", "numpy", "skops", "pandas"):
+        with contextlib.suppress(PackageNotFoundError):
+            out[pkg] = version(pkg)
+    return out

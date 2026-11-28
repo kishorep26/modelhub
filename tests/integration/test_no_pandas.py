@@ -20,6 +20,15 @@ class Block(importlib.abc.MetaPathFinder):
         return None
 
 sys.meta_path.insert(0, Block())
+
+# Not installed means no package metadata either (importlib.metadata.version raises).
+import importlib.metadata as md
+_real_version = md.version
+def _version(name):
+    if name.lower() in ("pandas", "pandera"):
+        raise md.PackageNotFoundError(name)
+    return _real_version(name)
+md.version = _version
 from modelhub.serving.flavors import FLAVORS
 from modelhub.serving.app import create_app  # the whole app module graph
 
