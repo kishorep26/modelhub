@@ -1,0 +1,15 @@
+# Never upload local secrets with `vercel deploy`
+.env
+.env.*
+!.env.example
+# Local tooling, data and build output (training never runs on Vercel)
+.venv/
+artifacts/
+data/
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+src/*.egg-info/
+# The web app is a separate Vercel project (root directory: web/)
+web/

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "index.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{web/**,tests/**,data/**,docs/**,scripts/**,deploy/**,configs/**,artifacts/**,.github/**,*.md,Dockerfile,docker-compose.yml,Makefile,requirements.lock,alembic.ini,src/modelhub/migrations/**}"
+    }
+  },
+  "crons": [{ "path": "/cron/daily", "schedule": "17 5 * * *" }]
+}

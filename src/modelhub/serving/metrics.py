@@ -52,3 +52,7 @@ STALE_AUTH = Counter(
     "modelhub_stale_auth_total",
     "API keys accepted from the expired key cache because the DB was unreachable",
 )
+RATE_LIMIT_ERRORS = Counter(
+    "modelhub_rate_limit_errors_total",
+    "Rate-limit checks skipped because the bucket store (database) was unreachable",
+)

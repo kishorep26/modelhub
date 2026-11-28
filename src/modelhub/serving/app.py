@@ -3,6 +3,7 @@
 import hmac
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -11,17 +12,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from opentelemetry import trace
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from modelhub import __version__
 from modelhub.config import Settings, get_settings
-from modelhub.db import Database, DriftReport, PredictionLog
+from modelhub.db import Database, DriftReport, PredictionLog, make_database
+from modelhub.monitoring.drift import run_drift_check
 from modelhub.registry import ALIASES, Conflict, NotFound, Registry, RegistryError, VersionInfo
 from modelhub.serving import metrics as M
 from modelhub.serving.flavors import FLAVORS
@@ -32,9 +35,15 @@ from modelhub.serving.model_cache import (
     Served,
 )
 from modelhub.serving.prediction_log import PredictionLogWriter
-from modelhub.serving.security import KeyStore, Principal, RateLimiter
+from modelhub.serving.security import (
+    DatabaseRateLimiter,
+    KeyStore,
+    Principal,
+    RateLimiter,
+    client_bucket_key,
+)
 from modelhub.serving.telemetry import setup_tracing
-from modelhub.storage import LocalArtifactStore
+from modelhub.storage import make_store
 
 log = logging.getLogger("modelhub.api")
 tracer = trace.get_tracer(__name__)
@@ -53,17 +62,57 @@ class BatchRequest(BaseModel):
 class State:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.db = Database(
-            settings.database_url,
-            connect_timeout=settings.db_connect_timeout_seconds,
-            pool_timeout=settings.db_pool_timeout_seconds,
-        )
-        self.registry = Registry(self.db, LocalArtifactStore(settings.artifact_root))
+        self.db = make_database(settings)
+        self.registry = Registry(self.db, make_store(settings))
         self.cache = ModelCache(self.registry, alias_ttl_seconds=settings.alias_cache_seconds)
         self.keys = KeyStore(self.db, settings.key_pepper, settings.key_cache_seconds)
-        self.limiter = RateLimiter(settings.rate_limit_per_minute, settings.rate_limit_burst)
+        self.limiter: RateLimiter | DatabaseRateLimiter
+        self.client_limiter: RateLimiter | DatabaseRateLimiter
+        if settings.rate_limit_backend == "database":
+            self.limiter = DatabaseRateLimiter(
+                self.db, settings.rate_limit_per_minute, settings.rate_limit_burst
+            )
+            self.client_limiter = DatabaseRateLimiter(
+                self.db, settings.client_rate_limit_per_minute, settings.client_rate_limit_burst
+            )
+        else:
+            self.limiter = RateLimiter(settings.rate_limit_per_minute, settings.rate_limit_burst)
+            self.client_limiter = RateLimiter(
+                settings.client_rate_limit_per_minute, settings.client_rate_limit_burst
+            )
         self.log_writer = PredictionLogWriter(self.db, settings.prediction_log_queue_size)
         self.ready = False
+        self._start_lock = threading.Lock()
+
+    def ensure_started(self) -> None:
+        """Idempotent startup. Called from the lifespan (containers) and lazily from the
+        first request (serverless, where the platform may not run ASGI lifespan events)."""
+        if self.ready:
+            return
+        with self._start_lock:
+            if self.ready:
+                return
+            s = self.settings
+            if s.auto_create_schema:
+                self.db.create_all()
+            for spec in filter(None, (x.strip() for x in s.bootstrap_api_keys.split(","))):
+                name, secret, role = spec.split(":", 2)
+                # insert-if-absent: a restart must not undo a CLI rotation/revocation
+                self.keys.ensure(name, role, secret)
+            # Warm the cache so the first real request doesn't pay deserialisation cost. A
+            # broken artifact must not stop the process: it is reported by /readyz instead.
+            for m in self.registry.list_models():
+                for alias in s.preload_aliases:
+                    if alias in m["aliases"]:
+                        try:
+                            self.cache.get(m["name"], alias)
+                        except (ModelUnavailable, RegistryUnavailable) as e:
+                            log.error("could not preload %s@%s: %s", m["name"], alias, e)
+            M.MODELS_LOADED.set(len(self.cache.loaded()))
+            if not s.serverless:
+                self.log_writer.start()
+            self.ready = True
+            log.info("modelhub api ready; loaded=%s", self.cache.loaded())
 
 
 def _version_dict(v: VersionInfo, full: bool = False) -> dict[str, Any]:
@@ -89,28 +138,13 @@ def _version_dict(v: VersionInfo, full: bool = False) -> dict[str, Any]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    settings.check_production()
     state = State(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        state.db.create_all()
-        for spec in filter(None, (s.strip() for s in settings.bootstrap_api_keys.split(","))):
-            name, secret, role = spec.split(":", 2)
-            # insert-if-absent: a restart must not undo a CLI rotation/revocation
-            state.keys.ensure(name, role, secret)
-        # Warm the cache so the first real request doesn't pay deserialisation cost. A
-        # broken artifact must not stop the process: it is reported by /readyz instead.
-        for m in state.registry.list_models():
-            for alias in settings.preload_aliases:
-                if alias in m["aliases"]:
-                    try:
-                        state.cache.get(m["name"], alias)
-                    except (ModelUnavailable, RegistryUnavailable) as e:
-                        log.error("could not preload %s@%s: %s", m["name"], alias, e)
-        M.MODELS_LOADED.set(len(state.cache.loaded()))
-        state.log_writer.start()
-        state.ready = True
-        log.info("modelhub api ready; loaded=%s", state.cache.loaded())
+        if not settings.serverless:
+            await run_in_threadpool(state.ensure_started)
         yield
         state.ready = False
         state.log_writer.stop()
@@ -145,6 +179,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def observe(request: Request, call_next: Callable[[Request], Any]) -> Response:
+        if not state.ready and request.url.path != "/healthz":
+            try:
+                await run_in_threadpool(state.ensure_started)
+            except SQLAlchemyError as e:  # e.g. Neon waking up / unreachable: retry later
+                log.error("startup deferred: %s", type(e).__name__)
+                return JSONResponse({"detail": "starting: database unavailable"}, 503)
         rid = request.headers.get("x-request-id") or str(uuid.uuid4())
         request.state.request_id = rid
         start = time.perf_counter()
@@ -176,19 +216,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "admin role required")
         return p
 
-    def rate_limit(p: Principal, cost: float) -> None:
-        if cost > state.limiter.burst:
-            raise HTTPException(
-                413,
-                f"request costs {cost:g} rate-limit tokens but the burst is "
-                f"{state.limiter.burst:g}; split the batch",
+    def rate_limit(p: Principal, cost: float, request: Request) -> None:
+        """Per-key bucket; plus, for the web app's proxy key, a per-end-user bucket keyed on
+        the client IP it forwards (a header only trusted proxy keys may set)."""
+        buckets: list[tuple[RateLimiter | DatabaseRateLimiter, str]] = [(state.limiter, p.name)]
+        client_ip = request.headers.get("x-modelhub-client-ip", "").strip()[:64]
+        if p.name in settings.trusted_proxy_keys and client_ip:
+            buckets.append(
+                (state.client_limiter, client_bucket_key(p.name, client_ip, settings.key_pepper))
             )
-        ok, retry = state.limiter.acquire(p.name, cost)
-        if not ok:
-            M.RATE_LIMITED.inc()
-            raise HTTPException(
-                429, "rate limit exceeded", headers={"Retry-After": str(math.ceil(retry))}
-            )
+        for limiter, key in buckets:
+            if cost > limiter.burst:
+                raise HTTPException(
+                    413,
+                    f"request costs {cost:g} rate-limit tokens but the burst is "
+                    f"{limiter.burst:g}; split the batch",
+                )
+            try:
+                ok, retry = limiter.acquire(key, cost)
+            except SQLAlchemyError:
+                # Fail open: a database hiccup should not take the demo down; counted.
+                M.RATE_LIMIT_ERRORS.inc()
+                continue
+            if not ok:
+                M.RATE_LIMITED.inc()
+                raise HTTPException(
+                    429, "rate limit exceeded", headers={"Retry-After": str(math.ceil(retry))}
+                )
 
     def resolve(name: str, ref: str) -> Served:
         try:
@@ -399,20 +453,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> None:
         if not settings.log_predictions:
             return
-        state.log_writer.submit(
-            PredictionLog(
-                model_name=served.info.model_name,
-                version=served.info.version,
-                api_key_name=p.name,
-                n_items=len(items),
-                latency_ms=(time.perf_counter() - start) * 1000,
-                status=status,
-                inputs=[i.model_dump(mode="json") for i in items],
-                features=served.model.drift_inputs(items),
-                outputs=[o.model_dump(mode="json", exclude_none=True) for o in outputs],
-                error=error,
-            )
+        row = PredictionLog(
+            model_name=served.info.model_name,
+            version=served.info.version,
+            api_key_name=p.name,
+            n_items=len(items),
+            latency_ms=(time.perf_counter() - start) * 1000,
+            status=status,
+            inputs=[i.model_dump(mode="json") for i in items],
+            features=served.model.drift_inputs(items),
+            outputs=[o.model_dump(mode="json", exclude_none=True) for o in outputs],
+            error=error,
         )
+        if settings.serverless:
+            state.log_writer.write_now(row)
+        else:
+            state.log_writer.submit(row)
 
     @app.post("/models/{name}/versions/{ref}/predict", tags=["predict"])
     def predict(
@@ -423,7 +479,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload: Annotated[dict[str, Any], Body(description="One item; see /models/{name}/schema")],
         explain: bool = False,
     ) -> dict[str, Any]:
-        rate_limit(p, 1)
+        rate_limit(p, 1, request)
         served = resolve(name, ref)
         outputs, rid = _run(request, served, [payload], explain, p)
         return {
@@ -444,7 +500,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if len(body.items) > settings.max_batch_size:
             raise HTTPException(413, f"batch too large (max {settings.max_batch_size})")
-        rate_limit(p, max(1.0, len(body.items) / 10))  # batches cost 1 token per 10 items
+        rate_limit(p, max(1.0, len(body.items) / 10), request)  # batches cost 1 token per 10 items
         served = resolve(name, ref)
         outputs, rid = _run(request, served, body.items, explain, p)
         return {
@@ -538,6 +594,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "drifted": r.drifted,
                 "created_at": r.created_at.isoformat(),
             }
+
+    # ---------------- jobs (admin / Vercel Cron) ----------------
+    def _drift_all(hours: int) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for m in state.registry.list_models():
+            if "production" not in m["aliases"]:
+                continue
+            r = run_drift_check(state.db, state.registry, m["name"], hours)
+            out[m["name"]] = {"n_samples": r.n_samples, "drifted": r.drifted,
+                              "features_scored": len(r.features)}  # fmt: skip
+        return out
+
+    @app.post("/admin/drift/{name}", tags=["jobs"])
+    def run_drift(
+        name: str,
+        p: Annotated[Principal, Depends(admin)],
+        hours: Annotated[int, Query(ge=1, le=MAX_SUMMARY_HOURS)] = 24,
+    ) -> dict[str, Any]:
+        """On-demand drift check for one model's production version (admin only)."""
+        require_model(name)
+        try:
+            r = run_drift_check(state.db, state.registry, name, hours)
+        except NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        return {"model_name": name, "version": r.version, "n_samples": r.n_samples,
+                "drifted": r.drifted, "features": r.features}  # fmt: skip
+
+    @app.get("/cron/daily", tags=["jobs"], include_in_schema=False)
+    def cron_daily(authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
+        """Vercel Cron (GET, `Authorization: Bearer $CRON_SECRET`): drift checks for every
+        production model, prediction-log retention, and stale rate-limit bucket cleanup."""
+        secret = settings.cron_secret
+        bearer = (authorization or "").removeprefix("Bearer ").strip()
+        if not (secret and bearer and hmac.compare_digest(bearer, secret)):
+            raise HTTPException(401, "cron secret required")
+        cutoff = datetime.now(UTC) - timedelta(days=settings.log_retention_days)
+        with state.db.session() as s:
+            pruned = s.execute(delete(PredictionLog).where(PredictionLog.created_at < cutoff))
+        buckets = state.limiter.prune() if isinstance(state.limiter, DatabaseRateLimiter) else 0
+        return {
+            "drift": _drift_all(24),
+            "prediction_logs_pruned": int(getattr(pruned, "rowcount", 0) or 0),
+            "rate_limit_buckets_pruned": buckets,
+        }
 
     return app
 

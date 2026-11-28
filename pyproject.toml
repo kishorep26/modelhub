@@ -8,10 +8,12 @@ dependencies = [
   "uvicorn[standard]>=0.55.0",
   "pydantic>=2.14.4",
   "pydantic-settings>=2.16.3",
+  "alembic>=1.20.1",
   "sqlalchemy>=2.1.9",
   "psycopg[binary]>=3.3.9",
   "numpy>=2.5.5",
   "scikit-learn>=1.9.1",
+  "vercel-blob>=0.6.2",
   "skops>=0.16.0",
   "pyyaml>=6.0.4",
   "prometheus-client>=0.26.0",
@@ -28,12 +30,19 @@ dev = ["modelhub[train]", "pytest>=9.2.0", "pytest-cov>=7.1.0", "httpx2>=2.16.2"
 [project.scripts]
 modelhub = "modelhub.cli:main"
 
+[tool.vercel]
+# The Vercel Python runtime serves this ASGI app (see docs/deploy.md).
+entrypoint = "index:app"
+
 [build-system]
 requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+modelhub = ["migrations/script.py.mako"]
 
 [tool.ruff]
 line-length = 100

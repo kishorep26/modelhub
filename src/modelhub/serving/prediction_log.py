@@ -26,6 +26,16 @@ class PredictionLogWriter:
         self._q: queue.Queue[object] = queue.Queue(maxsize=maxsize)
         self._thread: threading.Thread | None = None
 
+    def write_now(self, row: PredictionLog) -> None:
+        """Serverless mode: no background thread survives the response, so write inline.
+        Still best-effort: a failed write is counted and dropped, never surfaced."""
+        try:
+            with self.db.session() as s:
+                s.add(row)
+        except Exception:
+            M.PREDICTION_LOGS_DROPPED.labels("write_failed").inc()
+            log.exception("dropped a prediction log row")
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="prediction-log", daemon=True)
         self._thread.start()
