@@ -76,6 +76,44 @@ def proxy_scores(df: pd.DataFrame, query_idx: np.ndarray, rec_idx: np.ndarray) -
     return {"grade_agreement": float(g), "city_agreement": float(c), "level_jaccard": float(j)}
 
 
+def majority_recommendations(df: pd.DataFrame, train_idx: np.ndarray, n_queries: int,
+                             k: int) -> np.ndarray:  # fmt: skip
+    """Stronger-than-random baseline: always recommend schools with the training fold's most
+    common (grade, levels-served) profile, i.e. "just show typical schools"."""
+    profile = df.iloc[train_idx][["school_grade", *LEVELS]].astype(str).agg("|".join, axis=1)
+    typical = train_idx[(profile == profile.mode().iloc[0]).to_numpy()]
+    picks = np.resize(typical, k)  # repeat if fewer than k typical schools exist
+    return np.tile(picks, (n_queries, 1))
+
+
+def cross_validated_scores(
+    clean: pd.DataFrame,
+    df: pd.DataFrame,
+    features: list[str],
+    log_features: list[str],
+    metric: str,
+    k: int,
+    folds: int,
+    seed: int,
+) -> tuple[list[dict[str, float]], list[dict[str, float]], list[dict[str, float]]]:
+    """(model, random, majority) proxy scores per fold; index fit on the training fold only."""
+    x = clean[features].to_numpy(dtype=float)
+    logs = [f for f in log_features if f in features]
+    rng = np.random.default_rng(seed)
+    model, rand, majority = [], [], []
+    for train_idx, test_idx in KFold(n_splits=folds, shuffle=True, random_state=seed).split(x):
+        prep, nn = fit_index(x[train_idx], features, logs, metric)
+        _, nbrs = nn.kneighbors(prep.transform(log_transform(x[test_idx], features, logs)),
+                                n_neighbors=k)  # fmt: skip
+        model.append(proxy_scores(df, test_idx, train_idx[nbrs]))
+        r = np.stack([rng.choice(train_idx, size=k, replace=False) for _ in test_idx])
+        rand.append(proxy_scores(df, test_idx, r))
+        majority.append(
+            proxy_scores(df, test_idx, majority_recommendations(df, train_idx, len(test_idx), k))
+        )
+    return model, rand, majority
+
+
 def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
     seed, k = int(cfg["seed"]), int(cfg["k"])
     features: list[str] = cfg["features"]
@@ -87,30 +125,34 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
     x = clean[features].to_numpy(dtype=float)
     missing = {c: int(clean[c].isna().sum()) for c in sentinels}
 
-    rng = np.random.default_rng(seed)
-    model_scores: list[dict[str, float]] = []
-    random_scores: list[dict[str, float]] = []
-    folds = KFold(n_splits=cfg["cv_folds"], shuffle=True, random_state=seed)
-    for train_idx, test_idx in folds.split(x):
-        # Scaler + index see only the training fold; held-out schools are the queries.
-        prep, nn = fit_index(x[train_idx], features, log_features, metric)
-        q = prep.transform(log_transform(x[test_idx], features, log_features))
-        _, nbrs = nn.kneighbors(q, n_neighbors=k)
-        model_scores.append(proxy_scores(df, test_idx, train_idx[nbrs]))
-        rand = np.stack([rng.choice(train_idx, size=k, replace=False) for _ in test_idx])
-        random_scores.append(proxy_scores(df, test_idx, rand))
-
-    def mean(scores: list[dict[str, float]], key: str) -> float:
-        return float(np.mean([s[key] for s in scores]))
-
+    # Each proxy target is evaluated with an index that does NOT contain that target as a
+    # feature; otherwise the metric is circular (an index built on school_grade trivially
+    # returns same-grade schools). The circular numbers are kept, clearly labelled.
+    ablations = {
+        "grade_agreement": [f for f in features if f != "school_grade"],
+        "level_jaccard": [f for f in features if f not in LEVELS],
+        "city_agreement": features,  # city is never a feature
+    }
     metrics: dict[str, float] = {"n_schools": len(df), "k": k}
-    for key in ("grade_agreement", "city_agreement", "level_jaccard"):
-        metrics[f"{key}_at_k"] = mean(model_scores, key)
-        metrics[f"{key}_at_k_std"] = float(np.std([s[key] for s in model_scores]))
-        metrics[f"baseline_random_{key}_at_k"] = mean(random_scores, key)
-    metrics["grade_agreement_lift_vs_random"] = (
-        metrics["grade_agreement_at_k"] / metrics["baseline_random_grade_agreement_at_k"]
+    for key, feats in ablations.items():
+        model, rand, majority = cross_validated_scores(clean, df, feats, log_features, metric, k,
+                                                       cfg["cv_folds"], seed)  # fmt: skip
+        metrics[f"{key}_at_k"] = float(np.mean([s_[key] for s_ in model]))
+        metrics[f"{key}_at_k_std"] = float(np.std([s_[key] for s_ in model]))
+        metrics[f"baseline_random_{key}_at_k"] = float(np.mean([s_[key] for s_ in rand]))
+        metrics[f"baseline_majority_{key}_at_k"] = float(np.mean([s_[key] for s_ in majority]))
+    circular, _, _ = cross_validated_scores(clean, df, features, log_features, metric, k,
+                                            cfg["cv_folds"], seed)  # fmt: skip
+    metrics["circular_grade_agreement_at_k"] = float(
+        np.mean([s_["grade_agreement"] for s_ in circular])
     )
+    metrics["circular_level_jaccard_at_k"] = float(
+        np.mean([s_["level_jaccard"] for s_ in circular])
+    )
+    for key in ("grade_agreement", "level_jaccard"):
+        metrics[f"{key}_lift_vs_majority"] = (
+            metrics[f"{key}_at_k"] / metrics[f"baseline_majority_{key}_at_k"]
+        )
     log.info("school knn: %s", {k_: round(v, 3) for k_, v in metrics.items()})
 
     # The served index must contain every school, so the final fit uses all rows;
@@ -156,9 +198,11 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
         "data_stats": {"rows": len(df), "placeholder_values_set_missing": missing},
         "artifact_format": "skops",
         "evaluation_note": (
-            "Proxy metrics: for held-out schools, share of the k recommended schools with the "
-            "same state grade / same city, and Jaccard overlap of grade levels served, "
-            "versus k random schools. There is no user-feedback ground truth."
+            "Proxy metrics on held-out folds: share of the k recommended schools with the same "
+            "state grade, the same city, and Jaccard overlap of grade levels served. Each is "
+            "computed with an index that excludes that attribute from its features (so it is "
+            "not circular), against random and 'always recommend typical schools' baselines. "
+            "There is no user-feedback ground truth."
         ),
     }
     return TrainResult(artifact_path=artifact, params=params, metrics=metrics, extra=extra)

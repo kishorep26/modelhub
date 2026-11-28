@@ -54,7 +54,11 @@ log_features:
   - total_students_bullied
   - total_per_pupil_expenditure
 gate:
+  # Evaluated on held-out folds with the target attribute removed from the index features
+  # (non-circular). Floors sit ~1 fold-std below the observed values; the lift metrics
+  # require beating the "always recommend typical schools" baseline, not just random.
   min:
-    grade_agreement_at_k: 0.45
-    level_jaccard_at_k: 0.75
-    grade_agreement_lift_vs_random: 1.15   # >= 15% better than random recommendations
+    grade_agreement_at_k: 0.52
+    level_jaccard_at_k: 0.72
+    grade_agreement_lift_vs_majority: 1.08
+    level_jaccard_lift_vs_majority: 1.10

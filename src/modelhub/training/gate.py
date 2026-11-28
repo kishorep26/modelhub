@@ -7,6 +7,7 @@ tolerance) fails the build, just like a failing unit test.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ def check(
         value = metrics.get(name)
         if value is None:
             failures.append(f"{name}: missing")
+        elif not math.isfinite(value):  # NaN compares False to everything and would pass
+            failures.append(f"{name}={value}: not finite")
         elif value < floor:
             failures.append(f"{name}={value:.4f} below floor {floor}")
         elif reference and name in reference and value < reference[name] - ABS_TOLERANCE:
@@ -35,6 +38,8 @@ def check(
         value = metrics.get(name)
         if value is None:
             failures.append(f"{name}: missing")
+        elif not math.isfinite(value):
+            failures.append(f"{name}={value}: not finite")
         elif value > ceiling:
             failures.append(f"{name}={value:.4f} above ceiling {ceiling}")
         elif reference and name in reference and value > reference[name] * (1 + REL_TOLERANCE):

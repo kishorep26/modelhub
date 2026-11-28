@@ -6,8 +6,9 @@
     "test_mae_vs_dummy_ratio": 0.2785
   },
   "school-recommender": {
-    "grade_agreement_at_k": 0.6545,
-    "level_jaccard_at_k": 0.9517,
-    "grade_agreement_lift_vs_random": 1.7349
+    "grade_agreement_at_k": 0.5536,
+    "level_jaccard_at_k": 0.7675,
+    "grade_agreement_lift_vs_majority": 1.1712,
+    "level_jaccard_lift_vs_majority": 1.2089
   }
 }

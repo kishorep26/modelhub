@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import skops.io as sio
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
@@ -117,6 +118,34 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
                  metrics[f"{prefix}cv_r2_mean"], metrics[f"{prefix}test_r2"],
                  metrics[f"{prefix}test_mae"])  # fmt: skip
 
+    # Pessimistic bound: hold out whole manufacturers. The default split only keeps *exact*
+    # duplicate rows together; most test cars still have a near-twin (same make, engine,
+    # wheelbase) in training, so the headline numbers describe "price a variant of a model
+    # line we've seen", not "price a brand we've never seen". This estimate is very
+    # sensitive to which makes share a fold, so it is repeated over 5 fold assignments
+    # (full dataset, fresh models) and reported as pooled out-of-fold R²/MAE + worst fold.
+    for name in ("random_forest", "ridge"):
+        pooled_r2, maes, worst = [], [], np.inf
+        for rep in range(5):
+            folds = GroupKFold(n_splits=cfg["cv_folds"], shuffle=True, random_state=rep)
+            oof = np.empty_like(y, dtype=float)
+            for tr_i, te_i in folds.split(x, y, df["make"].to_numpy()):
+                m = clone(models[name]).fit(x.iloc[tr_i], y[tr_i])
+                oof[te_i] = m.predict(x.iloc[te_i])
+                worst = min(worst, float(r2_score(y[te_i], oof[te_i])))
+            pooled_r2.append(float(r2_score(y, oof)))
+            maes.append(float(mean_absolute_error(y, oof)))
+        prefix = "" if name == "random_forest" else f"baseline_{name}_"
+        metrics[f"{prefix}cv_by_make_r2_pooled"] = float(np.mean(pooled_r2))
+        metrics[f"{prefix}cv_by_make_r2_pooled_min"] = float(np.min(pooled_r2))
+        metrics[f"{prefix}cv_by_make_r2_worst_fold"] = worst
+        metrics[f"{prefix}cv_by_make_mae"] = float(np.mean(maes))
+    log.info("held-out-make CV (5 repeats): forest pooled r2=%.3f (min %.3f, worst fold %.2f, "
+             "mae %.0f); ridge pooled r2=%.3f",
+             metrics["cv_by_make_r2_pooled"], metrics["cv_by_make_r2_pooled_min"],
+             metrics["cv_by_make_r2_worst_fold"], metrics["cv_by_make_mae"],
+             metrics["baseline_ridge_cv_by_make_r2_pooled"])  # fmt: skip
+
     metrics["test_mae_vs_dummy_ratio"] = (
         metrics["test_mae"] / metrics["baseline_dummy_median_test_mae"]
     )
@@ -151,7 +180,8 @@ def train(cfg: dict[str, Any], out_dir: Path) -> TrainResult:
         },
         "categorical": {
             T.api_name(c): {
-                "choices": sorted(x[c].unique().tolist()),
+                # training split only: the serving layer rejects anything else (422)
+                "choices": sorted(x_tr[c].unique().tolist()),
                 "mode": str(x_tr[c].mode()[0]),
             }
             for c in cat_cols

@@ -54,7 +54,7 @@ def reference_profile(
     df: pd.DataFrame, numeric: list[str], categorical: list[str], bins: int = 10
 ) -> dict[str, Any]:
     """Training-time distribution snapshot used later by the drift job (PSI)."""
-    profile: dict[str, Any] = {"numeric": {}, "categorical": {}}
+    profile: dict[str, Any] = {"numeric": {}, "categorical": {}, "n": len(df)}
     for col in numeric:
         values = df[col].dropna().to_numpy(dtype=float)
         edges = np.unique(np.quantile(values, np.linspace(0, 1, bins + 1)))
@@ -64,6 +64,7 @@ def reference_profile(
             "proportions": (counts / counts.sum()).tolist(),
             "mean": float(values.mean()),
             "std": float(values.std()),
+            "n": len(values),
         }
     for col in categorical:
         freq = df[col].astype(str).value_counts(normalize=True)

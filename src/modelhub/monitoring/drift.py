@@ -2,17 +2,26 @@
 
 Run as a scheduled job (`modelhub drift --model car-price`); results go to the
 drift_reports table and are served at /models/{name}/drift (shown in the web monitoring view).
-Rule of thumb: PSI < 0.1 stable, 0.1-0.2 moderate shift, > 0.2 significant shift.
 
-PSI is biased upward for small samples (roughly (bins - 1) / n even with no drift), so a
-feature is only flagged when its PSI exceeds BOTH the rule-of-thumb threshold and the 99th
-percentile of PSI under "no drift", simulated by drawing n samples from the training
-proportions. Without this, 30-50 perfectly in-distribution requests get flagged.
+Why not just "PSI > 0.2"? With the sample sizes this project sees, plain PSI is mostly noise:
+  * PSI is biased upward for small samples, and the *reference* is itself a small sample
+    (162 cars), so even identical populations produce large PSI values.
+  * Empty bins: clipping proportions at 1e-4 makes every empty live bin add ~0.7 to PSI.
+  * Testing ~25 features at once turns a per-feature false-alarm rate into near-certain
+    report-level false alarms.
+
+So: counts are smoothed (Jeffreys, +0.5 per bin) on both sides, each feature's threshold is
+the (1 - alpha/F) quantile of PSI under "no drift", simulated by drawing BOTH a reference
+sample of the training size and a live sample of the observed size from the same
+distribution (Bonferroni over F tested features, family-wise alpha = 5%), never below the
+0.2 rule of thumb, and nothing is tested below MIN_SAMPLES. The model's output distribution
+is checked too when the training profile has one (car-price).
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -21,50 +30,143 @@ from sqlalchemy import select
 from modelhub.db import Database, DriftReport, PredictionLog
 from modelhub.registry import Registry
 
-EPS = 1e-4
-PSI_WARN, PSI_DRIFT = 0.1, 0.2
-MIN_SAMPLES = 30
-NULL_SIMULATIONS = 500
-NULL_QUANTILE = 0.99
+PSI_FLOOR = 0.2
+FAMILY_ALPHA = 0.05
+MIN_SAMPLES = 200
+NULL_SIMULATIONS = 4000
+
+
+def _smooth(counts: np.ndarray) -> np.ndarray:
+    c = np.asarray(counts, dtype=float) + 0.5
+    return c / c.sum(axis=-1, keepdims=True)
+
+
+def psi_from_counts(ref_counts: np.ndarray, live_counts: np.ndarray) -> np.ndarray:
+    """PSI between smoothed count vectors; works on (bins,) or (sims, bins) arrays."""
+    e, a = _smooth(ref_counts), _smooth(live_counts)
+    return np.sum((a - e) * np.log(a / e), axis=-1)
 
 
 def psi(expected: np.ndarray, actual: np.ndarray) -> float:
-    e = np.clip(np.asarray(expected, dtype=float), EPS, None)
-    a = np.clip(np.asarray(actual, dtype=float), EPS, None)
+    """Plain PSI between two proportion vectors (no smoothing); kept for reference/tests."""
+    e = np.clip(np.asarray(expected, dtype=float), 1e-6, None)
+    a = np.clip(np.asarray(actual, dtype=float), 1e-6, None)
     return float(np.sum((a - e) * np.log(a / e)))
 
 
-def null_threshold(expected: np.ndarray, n: int, seed: int = 0) -> float:
-    """PSI value exceeded only (1 - NULL_QUANTILE) of the time when there is no drift."""
+def null_threshold(
+    expected: np.ndarray, n_ref: int, n_live: int, alpha: float, seed: int = 0
+) -> float:
+    """PSI exceeded with probability `alpha` when reference and live share a distribution."""
     rng = np.random.default_rng(seed)
     p = np.asarray(expected, dtype=float)
     p = p / p.sum()
-    draws = rng.multinomial(n, p, size=NULL_SIMULATIONS) / n
-    scores = [psi(p, d) for d in draws]
-    return float(np.quantile(scores, NULL_QUANTILE))
+    ref = rng.multinomial(n_ref, p, size=NULL_SIMULATIONS)
+    live = rng.multinomial(n_live, p, size=NULL_SIMULATIONS)
+    return float(np.quantile(psi_from_counts(ref, live), 1 - alpha))
 
 
-def _numeric_props(ref: dict[str, Any], values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+@lru_cache(maxsize=256)
+def quantile_bin_null_threshold(
+    n_bins: int, n_ref: int, n_live: int, alpha: float, seed: int = 0
+) -> float:
+    """Exact null for a continuous feature: replay the whole procedure.
+
+    Reference bins are the *reference sample's own* quantiles (see reference_profile), so
+    the reference proportions are not multinomial draws. PSI is invariant to monotone
+    transforms, so simulating with uniforms is exact for any continuous distribution:
+    draw a reference sample, build quantile edges, draw a live sample, bin both, score.
+    """
+    rng = np.random.default_rng(seed)
+    scores = np.empty(NULL_SIMULATIONS)
+    qs = np.linspace(0, 1, n_bins + 1)
+    for i in range(NULL_SIMULATIONS):
+        ref = rng.random(n_ref)
+        edges = np.unique(np.quantile(ref, qs))
+        inner = edges[1:-1]
+        b = len(edges) - 1
+        ref_counts = np.bincount(np.searchsorted(inner, ref, side="right"), minlength=b)
+        live_counts = np.bincount(
+            np.searchsorted(inner, rng.random(n_live), side="right"), minlength=b
+        )
+        scores[i] = psi_from_counts(ref_counts, live_counts)
+    return float(np.quantile(scores, 1 - alpha))
+
+
+def _bin_counts(ref: dict[str, Any], values: np.ndarray) -> np.ndarray:
     edges = np.asarray(ref["edges"], dtype=float)
     inner = edges[1:-1]  # outer bins are open-ended so out-of-range values still count
-    counts = np.bincount(np.searchsorted(inner, values, side="right"), minlength=len(edges) - 1)
-    return np.asarray(ref["proportions"]), counts / float(max(1, int(counts.sum())))
+    return np.bincount(np.searchsorted(inner, values, side="right"), minlength=len(edges) - 1)
 
 
-def _categorical_props(ref: dict[str, float], values: list[str]) -> tuple[np.ndarray, np.ndarray]:
+def score_numeric(ref: dict[str, Any], values: np.ndarray, alpha: float) -> dict[str, Any]:
+    expected = np.asarray(ref["proportions"], dtype=float)
+    n_ref = int(ref.get("n", 200))
+    observed = float(psi_from_counts(expected * n_ref, _bin_counts(ref, values)))
+    # Continuous features: quantile-binning null. Discrete features (ties collapse bins,
+    # proportions are category frequencies): multinomial two-sample null. Use the larger.
+    threshold = max(
+        PSI_FLOOR,
+        null_threshold(expected, n_ref, len(values), alpha),
+        quantile_bin_null_threshold(len(expected), n_ref, len(values), round(alpha, 8)),
+    )
+    return {"psi": round(observed, 4), "threshold": round(threshold, 4),
+            "live_mean": float(values.mean()), "train_mean": ref["mean"]}  # fmt: skip
+
+
+def score_categorical(
+    ref: dict[str, float], n_ref: int, values: list[str], alpha: float
+) -> dict[str, Any]:
     cats = sorted(set(ref) | set(values))
-    n = max(1, len(values))
-    actual = np.array([values.count(c) / n for c in cats])
     expected = np.array([ref.get(c, 0.0) for c in cats])
-    return expected, actual
+    live = np.array([values.count(c) for c in cats], dtype=float)
+    observed = float(psi_from_counts(expected * n_ref, live))
+    # unseen categories get a tiny probability in the null so they can still be simulated
+    null_p = np.clip(expected, 0.5 / n_ref, None)
+    threshold = max(PSI_FLOOR, null_threshold(null_p, n_ref, len(values), alpha))
+    return {"psi": round(observed, 4), "threshold": round(threshold, 4)}
 
 
-def numeric_psi(ref: dict[str, Any], values: np.ndarray) -> float:
-    return psi(*_numeric_props(ref, values))
-
-
-def categorical_psi(ref: dict[str, float], values: list[str]) -> float:
-    return psi(*_categorical_props(ref, values))
+def evaluate(
+    profile: dict[str, Any], rows: list[dict[str, Any]], predictions: list[float]
+) -> tuple[dict[str, Any], list[str]]:
+    """Score every feature with enough samples; returns (per-feature results, drifted)."""
+    numeric: dict[str, np.ndarray] = {}
+    for col in profile.get("numeric", {}):
+        vals = np.array([r[col] for r in rows if r.get(col) is not None], dtype=float)
+        if len(vals) >= MIN_SAMPLES:
+            numeric[col] = vals
+    categorical: dict[str, list[str]] = {}
+    for col in profile.get("categorical", {}):
+        cvals = [str(r[col]) for r in rows if r.get(col) is not None]
+        if len(cvals) >= MIN_SAMPLES:
+            categorical[col] = cvals
+    pred_ref = profile.get("prediction")
+    check_pred = pred_ref is not None and len(predictions) >= MIN_SAMPLES
+    n_tests = len(numeric) + len(categorical) + int(check_pred)
+    if n_tests == 0:
+        return {}, []
+    alpha = FAMILY_ALPHA / n_tests  # Bonferroni: family-wise false-alarm rate <= 5%
+    n_ref = int(profile.get("n", 200))
+    features: dict[str, Any] = {}
+    for col, vals in numeric.items():
+        features[col] = score_numeric(profile["numeric"][col], vals, alpha)
+    for col, cvals in categorical.items():
+        features[col] = score_categorical(profile["categorical"][col], n_ref, cvals, alpha)
+    if check_pred and pred_ref is not None:
+        features["__prediction__"] = score_numeric(pred_ref, np.asarray(predictions), alpha)
+    drifted = []
+    for col, f in features.items():
+        f["status"] = (
+            "drift"
+            if f["psi"] > f["threshold"]
+            else "warn"
+            if f["psi"] > 0.75 * f["threshold"]
+            else "ok"
+        )
+        if f["status"] == "drift":
+            drifted.append(col)
+    return features, drifted
 
 
 def run_drift_check(
@@ -84,37 +186,13 @@ def run_drift_check(
             )
         ).all()
         rows = [f for log_row in logs for f in (log_row.features or [])]
-
-    features: dict[str, Any] = {}
-    drifted: list[str] = []
-    if len(rows) >= MIN_SAMPLES:
-        for col, ref in profile.get("numeric", {}).items():
-            vals = np.array([r[col] for r in rows if r.get(col) is not None], dtype=float)
-            if len(vals) < MIN_SAMPLES:
-                continue
-            expected, actual = _numeric_props(ref, vals)
-            features[col] = {
-                "psi": round(psi(expected, actual), 4),
-                "threshold": round(max(PSI_DRIFT, null_threshold(expected, len(vals))), 4),
-                "live_mean": float(vals.mean()),
-                "train_mean": ref["mean"],
-            }
-        for col, ref in profile.get("categorical", {}).items():
-            cvals = [str(r[col]) for r in rows if r.get(col) is not None]
-            if len(cvals) >= MIN_SAMPLES:
-                expected, actual = _categorical_props(ref, cvals)
-                features[col] = {
-                    "psi": round(psi(expected, actual), 4),
-                    "threshold": round(max(PSI_DRIFT, null_threshold(expected, len(cvals))), 4),
-                }
-        for col, f in features.items():
-            warn_at = max(PSI_WARN, 0.75 * f["threshold"])
-            f["status"] = (
-                "drift" if f["psi"] > f["threshold"] else "warn" if f["psi"] > warn_at else "ok"
-            )
-            if f["status"] == "drift":
-                drifted.append(col)
-
+        predictions = [
+            float(o["predicted_price"])
+            for log_row in logs
+            for o in (log_row.outputs or [])
+            if "predicted_price" in o
+        ]
+    features, drifted = evaluate(profile, rows, predictions)
     report = DriftReport(
         model_name=model_name,
         version=info.version,
