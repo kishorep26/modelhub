@@ -1,5 +1,6 @@
 """FastAPI application: registry browsing, prediction, alias management, monitoring."""
 
+import hmac
 import logging
 import math
 import time
@@ -9,22 +10,28 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from opentelemetry import trace
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from modelhub import __version__
 from modelhub.config import Settings, get_settings
 from modelhub.db import Database, DriftReport, PredictionLog
-from modelhub.registry import ALIASES, NotFound, Registry, RegistryError, VersionInfo
+from modelhub.registry import ALIASES, Conflict, NotFound, Registry, RegistryError, VersionInfo
 from modelhub.serving import metrics as M
 from modelhub.serving.flavors import FLAVORS
-from modelhub.serving.flavors.school_knn import UnknownSchool
-from modelhub.serving.model_cache import ModelCache, Served
+from modelhub.serving.model_cache import (
+    ModelCache,
+    ModelUnavailable,
+    RegistryUnavailable,
+    Served,
+)
+from modelhub.serving.prediction_log import PredictionLogWriter
 from modelhub.serving.security import KeyStore, Principal, RateLimiter
 from modelhub.serving.telemetry import setup_tracing
 from modelhub.storage import LocalArtifactStore
@@ -32,9 +39,11 @@ from modelhub.storage import LocalArtifactStore
 log = logging.getLogger("modelhub.api")
 tracer = trace.get_tracer(__name__)
 
+MAX_SUMMARY_HOURS = 720  # 30 days
+
 
 class PromoteRequest(BaseModel):
-    version: int = Field(..., ge=1)
+    version: int = Field(..., ge=1, le=2**31 - 1)
 
 
 class BatchRequest(BaseModel):
@@ -44,11 +53,16 @@ class BatchRequest(BaseModel):
 class State:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.db = Database(settings.database_url)
+        self.db = Database(
+            settings.database_url,
+            connect_timeout=settings.db_connect_timeout_seconds,
+            pool_timeout=settings.db_pool_timeout_seconds,
+        )
         self.registry = Registry(self.db, LocalArtifactStore(settings.artifact_root))
         self.cache = ModelCache(self.registry, alias_ttl_seconds=settings.alias_cache_seconds)
-        self.keys = KeyStore(self.db)
+        self.keys = KeyStore(self.db, settings.key_pepper, settings.key_cache_seconds)
         self.limiter = RateLimiter(settings.rate_limit_per_minute, settings.rate_limit_burst)
+        self.log_writer = PredictionLogWriter(self.db, settings.prediction_log_queue_size)
         self.ready = False
 
 
@@ -67,10 +81,9 @@ def _version_dict(v: VersionInfo, full: bool = False) -> dict[str, Any]:
         "created_at": v.created_at,
     }
     if full:
-        d["feature_spec"] = v.extra.get("feature_spec")
-        d["permutation_importance"] = v.extra.get("permutation_importance")
-        d["data_stats"] = v.extra.get("data_stats")
-        d["evaluation_note"] = v.extra.get("evaluation_note")
+        for key in ("feature_spec", "permutation_importance", "data_stats", "evaluation_note",
+                    "runtime"):  # fmt: skip
+            d[key] = v.extra.get(key)
     return d
 
 
@@ -83,17 +96,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state.db.create_all()
         for spec in filter(None, (s.strip() for s in settings.bootstrap_api_keys.split(","))):
             name, secret, role = spec.split(":", 2)
-            state.keys.create(name, role, secret)
-        # Warm the cache so the first real request doesn't pay deserialisation cost.
+            # insert-if-absent: a restart must not undo a CLI rotation/revocation
+            state.keys.ensure(name, role, secret)
+        # Warm the cache so the first real request doesn't pay deserialisation cost. A
+        # broken artifact must not stop the process: it is reported by /readyz instead.
         for m in state.registry.list_models():
             for alias in settings.preload_aliases:
                 if alias in m["aliases"]:
-                    state.cache.get(m["name"], alias)
+                    try:
+                        state.cache.get(m["name"], alias)
+                    except (ModelUnavailable, RegistryUnavailable) as e:
+                        log.error("could not preload %s@%s: %s", m["name"], alias, e)
         M.MODELS_LOADED.set(len(state.cache.loaded()))
+        state.log_writer.start()
         state.ready = True
         log.info("modelhub api ready; loaded=%s", state.cache.loaded())
         yield
         state.ready = False
+        state.log_writer.stop()
         state.db.engine.dispose()
 
     app = FastAPI(
@@ -111,6 +131,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["X-API-Key", "Content-Type"],
     )
     setup_tracing(app, settings)
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_down(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        M.DB_UNAVAILABLE.labels(request.url.path.split("/")[1] or "root").inc()
+        log.error("database error on %s: %s", request.url.path, type(exc).__name__)
+        return JSONResponse({"detail": "database unavailable"}, status_code=503)
+
+    @app.exception_handler(RegistryUnavailable)
+    async def registry_down(request: Request, exc: RegistryUnavailable) -> JSONResponse:
+        M.DB_UNAVAILABLE.labels("registry").inc()
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.middleware("http")
     async def observe(request: Request, call_next: Callable[[Request], Any]) -> Response:
@@ -133,8 +164,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------- dependencies ----------------
     def principal(x_api_key: Annotated[str | None, Header()] = None) -> Principal:
         if settings.auth_disabled:
-            return Principal(name="anonymous", role="admin")
-        p = state.keys.authenticate(x_api_key)
+            # Local demos only: anonymous callers may predict, never move aliases.
+            return Principal(name="anonymous", role="predict")
+        p = state.keys.authenticate(x_api_key)  # DB down + uncached key -> 503 handler
         if p is None:
             raise HTTPException(401, "missing or invalid X-API-Key")
         return p
@@ -145,6 +177,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return p
 
     def rate_limit(p: Principal, cost: float) -> None:
+        if cost > state.limiter.burst:
+            raise HTTPException(
+                413,
+                f"request costs {cost:g} rate-limit tokens but the burst is "
+                f"{state.limiter.burst:g}; split the batch",
+            )
         ok, retry = state.limiter.acquire(p.name, cost)
         if not ok:
             M.RATE_LIMITED.inc()
@@ -157,8 +195,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             served = state.cache.get(name, ref)
         except NotFound as e:
             raise HTTPException(404, str(e)) from e
+        except ModelUnavailable as e:
+            raise HTTPException(503, f"model artifact unavailable: {e}") from e
         M.MODELS_LOADED.set(len(state.cache.loaded()))
         return served
+
+    def require_model(name: str) -> None:
+        if name not in {m["name"] for m in state.registry.list_models()}:
+            raise HTTPException(404, f"model {name} not found")
 
     # ---------------- probes ----------------
     @app.get("/healthz", tags=["ops"])
@@ -168,21 +212,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/readyz", tags=["ops"])
     def readyz() -> JSONResponse:
-        """Readiness: DB reachable and production models loaded."""
+        """Readiness. 503 only until startup has finished.
+
+        A database outage is reported as `degraded` with 200: cached models and aliases
+        keep serving, and with a single always-on machine (see deploy/fly.toml) failing
+        this check would take the only instance out of rotation and turn a partial
+        outage into a full one.
+        """
         checks: dict[str, Any] = {"startup_complete": state.ready}
         try:
             with state.db.session() as s:
                 s.execute(text("SELECT 1"))
             checks["database"] = True
-        except Exception as e:  # pragma: no cover - exercised manually
+        except SQLAlchemyError as e:
             checks["database"] = False
             checks["database_error"] = type(e).__name__
         checks["models_loaded"] = [f"{n}:v{v}" for n, v in state.cache.loaded()]
-        ok = checks["startup_complete"] and checks["database"]
-        return JSONResponse(checks, status_code=200 if ok else 503)
+        healthy = checks["database"] and bool(checks["models_loaded"])
+        checks["status"] = "ok" if healthy else "degraded"
+        return JSONResponse(checks, status_code=200 if state.ready else 503)
 
     @app.get("/metrics", tags=["ops"], include_in_schema=False)
-    def prometheus_metrics() -> Response:
+    def prometheus_metrics(
+        authorization: Annotated[str | None, Header()] = None,
+        x_api_key: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        """Prometheus scrape: `Authorization: Bearer <MODELHUB_METRICS_TOKEN>` or an admin key."""
+        token = settings.metrics_token
+        bearer = (authorization or "").removeprefix("Bearer ").strip()
+        if not (token and bearer and hmac.compare_digest(bearer, token)):
+            p = None if settings.auth_disabled else state.keys.authenticate(x_api_key)
+            if p is None or p.role != "admin":
+                raise HTTPException(401, "metrics require a bearer token or an admin key")
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     # ---------------- registry (read) ----------------
@@ -223,33 +284,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/models/{name}/aliases/history", tags=["registry"])
-    def alias_history(name: str) -> list[dict[str, Any]]:
-        return state.registry.alias_history(name)
+    def alias_history(
+        name: str, p: Annotated[Principal, Depends(principal)]
+    ) -> list[dict[str, Any]]:
+        """Alias moves. `actor` (an API key name) is only shown to admin keys."""
+        require_model(name)
+        events = state.registry.alias_history(name)
+        if p.role != "admin":
+            for e in events:
+                e.pop("actor", None)
+        return events
 
     # ---------------- registry (write, admin) ----------------
+    def _check_alias(alias: str) -> None:
+        if alias not in ALIASES:
+            raise HTTPException(400, f"unknown alias {alias!r}; expected one of {ALIASES}")
+
+    def _preload(name: str, version: int, action: str) -> None:
+        """Verify + deserialize the target before any alias moves, so a bad artifact can
+        never become what `production` points at."""
+        try:
+            state.cache.load(name, version)
+        except NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        except ModelUnavailable as e:
+            raise HTTPException(409, f"refusing to {action}: {e}") from e
+
     @app.post("/models/{name}/aliases/{alias}", tags=["registry"])
     def promote(
         name: str, alias: str, body: PromoteRequest, p: Annotated[Principal, Depends(admin)]
     ) -> dict[str, Any]:
+        _check_alias(alias)
+        _preload(name, body.version, "promote")
         try:
             state.registry.set_alias(name, alias, body.version, actor=p.name)
         except NotFound as e:
             raise HTTPException(404, str(e)) from e
-        except RegistryError as e:
-            raise HTTPException(400, str(e)) from e
-        state.cache.invalidate_alias(name, alias)
-        state.cache.get(name, alias)  # pre-load so the switch is instant for callers
+        except RegistryError as e:  # Conflict or no-op promote
+            raise HTTPException(409, str(e)) from e
+        finally:
+            state.cache.invalidate_alias(name, alias)
         return {"model_name": name, "alias": alias, "version": body.version}
 
     @app.post("/models/{name}/aliases/{alias}/rollback", tags=["registry"])
     def rollback(name: str, alias: str, p: Annotated[Principal, Depends(admin)]) -> dict[str, Any]:
+        _check_alias(alias)
         try:
-            version = state.registry.rollback(name, alias, actor=p.name)
+            current, target = state.registry.rollback_target(name, alias)
         except NotFound as e:
             raise HTTPException(404, str(e)) from e
         except RegistryError as e:
             raise HTTPException(409, str(e)) from e
-        state.cache.invalidate_alias(name, alias)
+        _preload(name, target, "roll back")
+        try:
+            version = state.registry.rollback(name, alias, actor=p.name, expected_current=current)
+        except Conflict as e:
+            raise HTTPException(409, str(e)) from e
+        finally:
+            state.cache.invalidate_alias(name, alias)
         return {"model_name": name, "alias": alias, "version": version}
 
     # ---------------- prediction ----------------
@@ -264,18 +356,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {"item": i, "loc": err["loc"], "msg": err["msg"], "type": err["type"]}
                     for err in e.errors(include_url=False, include_context=False)
                 )
+        if not errors:
+            errors = served.model.check(items)  # version-specific (e.g. unseen categories)
         if errors:
             M.PREDICTION_ERRORS.labels(served.info.model_name, "validation").inc()
             raise HTTPException(422, errors)
         return items
 
     def _run(
-        request: Request,
-        background: BackgroundTasks,
-        served: Served,
-        raw: list[dict[str, Any]],
-        explain: bool,
-        p: Principal,
+        request: Request, served: Served, raw: list[dict[str, Any]], explain: bool, p: Principal
     ) -> tuple[list[BaseModel], str]:
         info = served.info
         items = _validate(served, raw)
@@ -286,13 +375,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             span.set_attribute("batch.size", len(items))
             try:
                 outputs = served.model.predict(items, explain)
-            except UnknownSchool as e:
-                M.PREDICTION_ERRORS.labels(info.model_name, "unknown_entity").inc()
-                _log(background, served, p, items, [], start, "error", str(e))
-                raise HTTPException(404, str(e)) from e
             except Exception as e:
                 M.PREDICTION_ERRORS.labels(info.model_name, "internal").inc()
-                _log(background, served, p, items, [], start, "error", type(e).__name__)
+                _log(served, p, items, [], start, "error", type(e).__name__)
                 log.exception("prediction failed")
                 raise HTTPException(500, "prediction failed") from e
         elapsed = time.perf_counter() - start
@@ -300,11 +385,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         M.PREDICTIONS.labels(info.model_name, str(info.version)).inc(len(items))
         for value in served.model.numeric_outputs(outputs):
             M.PREDICTION_VALUE.labels(info.model_name).observe(value)
-        _log(background, served, p, items, outputs, start, "ok", None)
+        _log(served, p, items, outputs, start, "ok", None)
         return outputs, request.state.request_id
 
     def _log(
-        background: BackgroundTasks,
         served: Served,
         p: Principal,
         items: list[Any],
@@ -315,44 +399,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> None:
         if not settings.log_predictions:
             return
-        row = PredictionLog(
-            model_name=served.info.model_name,
-            version=served.info.version,
-            api_key_name=p.name,
-            n_items=len(items),
-            latency_ms=(time.perf_counter() - start) * 1000,
-            status=status,
-            inputs=[i.model_dump(mode="json") for i in items],
-            features=served.model.drift_inputs(items),
-            outputs=[o.model_dump(mode="json", exclude_none=True) for o in outputs],
-            error=error,
+        state.log_writer.submit(
+            PredictionLog(
+                model_name=served.info.model_name,
+                version=served.info.version,
+                api_key_name=p.name,
+                n_items=len(items),
+                latency_ms=(time.perf_counter() - start) * 1000,
+                status=status,
+                inputs=[i.model_dump(mode="json") for i in items],
+                features=served.model.drift_inputs(items),
+                outputs=[o.model_dump(mode="json", exclude_none=True) for o in outputs],
+                error=error,
+            )
         )
-
-        def write() -> None:
-            try:
-                with state.db.session() as s:
-                    s.add(row)
-            except Exception:  # logging must never break serving
-                log.exception("failed to write prediction log")
-
-        if status == "ok":
-            background.add_task(write)
-        else:
-            write()  # error responses skip background tasks, so log synchronously
 
     @app.post("/models/{name}/versions/{ref}/predict", tags=["predict"])
     def predict(
         name: str,
         ref: str,
         request: Request,
-        background: BackgroundTasks,
         p: Annotated[Principal, Depends(principal)],
         payload: Annotated[dict[str, Any], Body(description="One item; see /models/{name}/schema")],
         explain: bool = False,
     ) -> dict[str, Any]:
         rate_limit(p, 1)
         served = resolve(name, ref)
-        outputs, rid = _run(request, background, served, [payload], explain, p)
+        outputs, rid = _run(request, served, [payload], explain, p)
         return {
             "model_name": name,
             "version": served.info.version,
@@ -366,7 +439,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ref: str,
         body: BatchRequest,
         request: Request,
-        background: BackgroundTasks,
         p: Annotated[Principal, Depends(principal)],
         explain: bool = False,
     ) -> dict[str, Any]:
@@ -374,7 +446,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(413, f"batch too large (max {settings.max_batch_size})")
         rate_limit(p, max(1.0, len(body.items) / 10))  # batches cost 1 token per 10 items
         served = resolve(name, ref)
-        outputs, rid = _run(request, background, served, body.items, explain, p)
+        outputs, rid = _run(request, served, body.items, explain, p)
         return {
             "model_name": name,
             "version": served.info.version,
@@ -384,7 +456,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---------------- monitoring ----------------
     @app.get("/monitoring/summary", tags=["monitoring"])
-    def monitoring_summary(hours: int = 24) -> dict[str, Any]:
+    def monitoring_summary(
+        p: Annotated[Principal, Depends(principal)],
+        hours: Annotated[int, Query(ge=1, le=MAX_SUMMARY_HOURS)] = 24,
+    ) -> dict[str, Any]:
         since = datetime.now(UTC) - timedelta(hours=hours)
         with state.db.session() as s:
             rows = s.execute(
@@ -394,7 +469,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     PredictionLog.status,
                     func.count(),
                     func.sum(PredictionLog.n_items),
-                    func.avg(PredictionLog.latency_ms),
+                    func.sum(PredictionLog.latency_ms),
                     func.max(PredictionLog.latency_ms),
                 )
                 .where(PredictionLog.created_at >= since)
@@ -416,7 +491,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     elif o.get("matches"):
                         values.setdefault(r.model_name, []).append(o["matches"][0]["distance"])
         per_model: dict[str, dict[str, Any]] = {}
-        for model_name, version, status, n_req, n_items, avg_ms, max_ms in rows:
+        for model_name, version, status, n_req, n_items, sum_ms, max_ms in rows:
             m = per_model.setdefault(
                 model_name, {"requests": 0, "errors": 0, "items": 0, "versions": {}}
             )
@@ -424,11 +499,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             m["items"] += int(n_items or 0)
             if status == "error":
                 m["errors"] += n_req
-            vv = m["versions"].setdefault(str(version), {"requests": 0, "avg_latency_ms": 0.0})
+            # Accumulate across status groups (ok + error) instead of overwriting.
+            vv = m["versions"].setdefault(
+                str(version), {"requests": 0, "_sum_ms": 0.0, "max_latency_ms": 0.0}
+            )
             vv["requests"] += n_req
-            vv["avg_latency_ms"] = round(float(avg_ms), 2)
-            vv["max_latency_ms"] = round(float(max_ms), 2)
+            vv["_sum_ms"] += float(sum_ms or 0.0)
+            vv["max_latency_ms"] = round(max(vv["max_latency_ms"], float(max_ms or 0.0)), 2)
         for name, m in per_model.items():
+            for vv in m["versions"].values():
+                vv["avg_latency_ms"] = round(vv.pop("_sum_ms") / vv["requests"], 2)
             m["error_rate"] = round(m["errors"] / m["requests"], 4) if m["requests"] else 0.0
             lat = sorted(latencies.get(name, []))
             if lat:
@@ -438,7 +518,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"window_hours": hours, "models": per_model}
 
     @app.get("/models/{name}/drift", tags=["monitoring"])
-    def latest_drift(name: str) -> dict[str, Any]:
+    def latest_drift(name: str, p: Annotated[Principal, Depends(principal)]) -> dict[str, Any]:
         with state.db.session() as s:
             r = s.scalar(
                 select(DriftReport)
@@ -459,5 +539,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "created_at": r.created_at.isoformat(),
             }
 
-    _ = ALIASES  # exported for docs; aliases are validated by the registry
     return app
+
+
+__all__ = ["Database", "create_app"]

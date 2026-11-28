@@ -22,6 +22,15 @@ class Settings(BaseSettings):
     rate_limit_burst: int = 30
     max_batch_size: int = 256
     alias_cache_seconds: float = 5.0
+    # Keyed hashing of API keys; must be the same for the API and the CLI. Keep it out of
+    # the database (env var / secret store) so a leaked api_keys table can't be cracked.
+    key_pepper: str = "modelhub-dev-pepper-change-me"
+    key_cache_seconds: float = 30.0  # max time a revoked/rotated key keeps working
+    # /metrics requires `Authorization: Bearer <metrics_token>`, or an admin API key.
+    metrics_token: str | None = None
+    prediction_log_queue_size: int = 1000
+    db_connect_timeout_seconds: int = 3
+    db_pool_timeout_seconds: int = 5
 
     # Aliases whose models are loaded eagerly at startup (warm cache => no first-request penalty).
     preload_aliases: list[str] = Field(default_factory=lambda: ["production"])

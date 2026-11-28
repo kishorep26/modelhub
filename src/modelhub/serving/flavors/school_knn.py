@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 from pydantic import BaseModel
 
-from modelhub.serving.flavors.base import safe_load
+from modelhub.serving.flavors.base import check_compatibility, safe_loads
 from modelhub.tenants.schools import (
     LEVEL_COLUMNS,
     SchoolMatch,
@@ -99,6 +98,19 @@ class LoadedSchoolKnn:
             candidates_after_filters=int(mask.sum()),
         )
 
+    def check(self, items: list[Any]) -> list[dict[str, Any]]:
+        """Unknown school names are a client error (422), not a server/model error."""
+        return [
+            {
+                "item": i,
+                "loc": ["school_name"],
+                "msg": f"unknown school: {q.school_name!r}",
+                "type": "unknown_school",
+            }
+            for i, q in enumerate(items)
+            if q.school_name.strip().lower() not in self.index
+        ]
+
     def predict(self, items: list[Any], explain: bool) -> list[BaseModel]:
         return [self._one(q, explain) for q in items]
 
@@ -126,8 +138,9 @@ class SchoolKnnFlavor:
     input_model: type[BaseModel] = SchoolQuery
     output_model: type[BaseModel] = SchoolRecommendations
 
-    def load(self, path: Path, metadata: dict[str, Any]) -> LoadedSchoolKnn:
-        return LoadedSchoolKnn(safe_load(path))
+    def load(self, data: bytes, metadata: dict[str, Any]) -> LoadedSchoolKnn:
+        check_compatibility("school_knn", metadata)
+        return LoadedSchoolKnn(safe_loads(data, "school-recommender artifact"))
 
 
 __all__ = ["LEVEL_COLUMNS", "SchoolKnnFlavor", "UnknownSchool"]

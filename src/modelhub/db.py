@@ -132,10 +132,15 @@ class DriftReport(Base):
 
 
 class Database:
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, connect_timeout: int = 3, pool_timeout: int = 5) -> None:
         kwargs: dict[str, Any] = {"pool_pre_ping": True}
         if url.startswith("sqlite"):
-            kwargs["connect_args"] = {"check_same_thread": False}
+            kwargs["connect_args"] = {"check_same_thread": False, "timeout": connect_timeout}
+        else:
+            # Fail fast when Postgres is unreachable instead of hanging request threads;
+            # callers then fall back to cached state or return 503.
+            kwargs["connect_args"] = {"connect_timeout": connect_timeout}
+            kwargs["pool_timeout"] = pool_timeout
         self.engine: Engine = create_engine(url, **kwargs)
         self._sessionmaker = sessionmaker(self.engine, expire_on_commit=False)
 

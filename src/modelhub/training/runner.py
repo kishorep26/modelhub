@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from modelhub.registry import Registry
+from modelhub.tenants import runtime_fingerprint, schema_fingerprint
 from modelhub.training import gate
 from modelhub.training.common import TrainResult, git_sha, load_config, sha256_bytes_of
 from modelhub.training.pipelines import car_price, school_knn
@@ -40,7 +42,11 @@ def run(
         cfg[key] = {**cfg[key], **value} if isinstance(value, dict) else value
     name, flavor = cfg["model_name"], cfg["flavor"]
     out_dir = out_root / "runs" / name
-    result = PIPELINES[flavor](cfg, out_dir)
+    # Any library warning (deprecations, convergence, dtype coercions) fails the run:
+    # a model that trained "with warnings" never reaches the registry.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = PIPELINES[flavor](cfg, out_dir)
 
     reference = gate.load_reference(reference_path, name) if reference_path else None
     failures = gate.check(result.metrics, cfg.get("gate", {}), reference)
@@ -71,7 +77,12 @@ def run(
             git_sha=summary["git_sha"],
             params=result.params,
             metrics=result.metrics,
-            extra={**result.extra, "config": cfg},
+            extra={
+                **result.extra,
+                "config": cfg,
+                "runtime": runtime_fingerprint(),
+                "input_schema_sha256": schema_fingerprint(flavor),
+            },
         )
         summary["version"] = version
         log.info("registered %s v%d", name, version)

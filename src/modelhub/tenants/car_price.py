@@ -88,9 +88,10 @@ class FeatureContribution(BaseModel):
 
 
 class CarPrediction(BaseModel):
-    predicted_price: float
     currency: Literal["USD"] = "USD"
-    # Saabas decomposition: base_value + sum(contributions) == predicted_price
+    predicted_price: float = Field(..., description="Rounded to cents")
+    # Saabas decomposition, returned unrounded: base_value + sum(contributions) equals the
+    # model's unrounded prediction (to ~1e-6); predicted_price is that value rounded to cents.
     base_value: float | None = None
     contributions: list[FeatureContribution] | None = None
 

@@ -30,3 +30,25 @@ PREDICTION_VALUE = Histogram(
 )
 RATE_LIMITED = Counter("modelhub_rate_limited_total", "Requests rejected by the rate limiter")
 MODELS_LOADED = Gauge("modelhub_models_loaded", "Model versions resident in memory")
+STALE_ALIAS = Counter(
+    "modelhub_stale_alias_total",
+    "Alias resolutions answered from the last known mapping because the DB was unreachable",
+    ["model"],
+)
+MODEL_LOAD_FAILURES = Counter(
+    "modelhub_model_load_failures_total",
+    "Artifacts that failed integrity, type allow-list or compatibility checks",
+    ["model", "reason"],
+)
+PREDICTION_LOGS_DROPPED = Counter(
+    "modelhub_prediction_logs_dropped_total",
+    "Prediction-log rows dropped (queue full or DB write failed)",
+    ["reason"],
+)
+DB_UNAVAILABLE = Counter(
+    "modelhub_db_unavailable_total", "Requests that hit an unreachable database", ["operation"]
+)
+STALE_AUTH = Counter(
+    "modelhub_stale_auth_total",
+    "API keys accepted from the expired key cache because the DB was unreachable",
+)
