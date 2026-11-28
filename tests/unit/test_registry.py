@@ -121,4 +121,6 @@ def test_concurrent_promotes_serialise_on_postgres(tmp_path: Path) -> None:
     assert not errors
     assert [e["from_version"] for e in events] == [None, 1, events[1]["to_version"]]
     reg.db.engine.dispose()
-    Base.metadata.drop_all(Database(url).engine)
+    cleanup = Database(url)
+    Base.metadata.drop_all(cleanup.engine)
+    cleanup.engine.dispose()
