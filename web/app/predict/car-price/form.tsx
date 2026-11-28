@@ -124,7 +124,7 @@ export function CarForm({ spec }: { spec: CarFeatureSpec }) {
             <h3 className="mt-4 text-sm font-medium">Why this price?</h3>
             <p className="mb-2 text-xs text-zinc-500">
               Average training price {usd(pred.base_value ?? 0)}, plus per-feature contributions (tree-path
-              decomposition; they sum exactly to the estimate).
+              decomposition; before rounding to cents they sum exactly to the estimate).
             </p>
             <ul className="space-y-1.5 text-xs">
               {contributions.slice(0, 10).map((c) => (

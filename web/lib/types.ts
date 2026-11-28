@@ -55,7 +55,8 @@ export interface AliasEvent {
   from_version: number | null;
   to_version: number;
   action: string;
-  actor: string;
+  /** Only returned to admin keys; the web app uses a predict key. */
+  actor?: string;
   at: string;
 }
 

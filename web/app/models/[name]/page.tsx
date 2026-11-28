@@ -106,7 +106,8 @@ export default async function ModelPage({ params }: Props) {
               {history.map((h, i) => (
                 <li key={i} className="font-mono text-xs">
                   {h.at.slice(0, 19).replace("T", " ")} {h.action} {h.alias}: {h.from_version ?? "—"} → v
-                  {h.to_version} by {h.actor}
+                  {h.to_version}
+                  {h.actor ? ` by ${h.actor}` : ""}
                 </li>
               ))}
             </ul>

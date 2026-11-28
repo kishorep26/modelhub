@@ -109,7 +109,7 @@ export default async function MonitoringPage() {
                         .slice(0, 10)
                         .map(([f, s]) => (
                           <li key={f} className="flex items-center justify-between gap-2">
-                            <span className="truncate">{label(f)}</span>
+                            <span className="truncate">{f === "__prediction__" ? "model output" : label(f)}</span>
                             <span title={`flag above ${s.threshold.toFixed(2)} (small-sample aware)`}>
                               <Badge tone={s.status === "drift" ? "red" : s.status === "warn" ? "amber" : "green"}>
                                 {s.psi.toFixed(2)} / {s.threshold.toFixed(2)}

@@ -41,6 +41,11 @@ def main() -> None:
     base = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
     key = sys.argv[2] if len(sys.argv) > 2 else "dev-predict-key-change-me"
     cars, _ = load_dataset("data/automobile_raw.csv", ["?"])
+    # The API rejects categories the production version never saw in training (422).
+    with urllib.request.urlopen(f"{base}/models/car-price/versions/production", timeout=10) as r:
+        spec = json.load(r)["feature_spec"]["categorical"]
+    for col, api in T.CATEGORICAL.items():
+        cars = cars[cars[col].isin(spec[api]["choices"])]
     items = []
     for _, row in cars.sample(60, random_state=0).iterrows():
         item = {T.api_name(c): row[c] for c in T.FEATURES if not pd.isna(row[c])}
