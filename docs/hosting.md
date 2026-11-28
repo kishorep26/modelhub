@@ -29,17 +29,34 @@ flowchart LR
 
 * **API on Fly.io**, `deploy/fly.toml`: `min_machines_running = 1` and `auto_stop_machines = "off"`,
   so one machine is always warm. Models for the `production` alias are loaded at startup
-  (measured locally: 2.6 s from process start to `/readyz` = 200 with both models loaded),
+  (measured locally: 2.9 s from process start to `/readyz` = 200 with both models loaded),
   and Fly's health check targets `/readyz`, so traffic only arrives after that.
+  `/readyz` returns 503 only until startup completes. A database outage is reported as
+  `"status": "degraded"` with 200, so the only machine isn't pulled from rotation while
+  it can still serve from cache.
   - Cheaper middle ground (not tested): `auto_stop_machines = "suspend"` lets Fly snapshot
     the VM, and Fly documents resume times in the hundreds of milliseconds instead of a full boot.
-* **First boot / lost volume:** `deploy/start.sh` runs `modelhub bootstrap`, which trains and
-  registers a model only if its `production` version is missing or fails the SHA-256 check.
-  Normal restarts skip training.
+* **First boot / lost volume:** `deploy/start.sh` starts as root only to `chown` the
+  root-owned Fly volume at `/data`, then drops to uid 10001 with `setpriv` (not verified
+  on Fly). It then runs `modelhub bootstrap`, which trains and registers a model only if
+  its `production` version is missing or not loadable. A failed run or gate is logged and
+  the API starts anyway, so the machine doesn't crash-loop. Normal restarts skip training.
 * **Postgres:** any managed Postgres works through `MODELHUB_DATABASE_URL` (Fly Postgres, Neon,
-  Supabase). If it scales to zero (Neon free tier), the first query after idle is slower.
-  The API limits the impact: alias→version lookups are cached for 5 s, and prediction
-  logging runs after the response is sent.
+  Supabase). What the API needs Postgres for on the request path, and what happens
+  when the database is slow or unreachable:
+  - alias → version: cached 5 s. On a DB error, the last known mapping keeps serving
+    (`modelhub_stale_alias_total`).
+  - API keys: cached 30 s. On a DB error, previously verified keys keep working
+    (`modelhub_stale_auth_total`) and unknown keys get 503.
+  - models: in memory after the first load.
+  - prediction logs: written by a background thread from a bounded queue, so they are
+    off the request path; rows are dropped and counted when the queue is full.
+  - Connections time out after 3 s, and pool checkout after 5 s.
+
+  I have not measured a scale-to-zero provider (e.g. Neon's free tier). When its compute
+  is suspended, any request that misses these caches waits for the wake-up. That includes
+  the first request after more than 5 s without traffic, because the alias cache will
+  have expired. An always-on Postgres avoids that.
 * **Web on Vercel:** import the repo with root directory `web/`. Set `MODELHUB_API_URL`
   (the Fly URL) and `MODELHUB_API_KEY` (a `predict`-role key) as **server-side** env vars.
   The browser never sees the key, because predictions go through `app/api/predict/[model]`.
@@ -58,8 +75,10 @@ fly deploy -c deploy/fly.toml
 # Then set MODELHUB_CORS_ORIGINS in fly.toml to the Vercel domain.
 ```
 
-## Known gaps for multi-replica deployments
+## Known gaps
 
+* Every web visitor shares the `web` API key's rate-limit bucket. Per-client limiting
+  would go at the edge (Vercel firewall) or in `web/app/api/predict/[model]/route.ts`.
 * The rate limiter is in-process, so N replicas allow N× the configured rate. A Redis token
   bucket would fix that.
 * Artifacts live on a per-machine volume. More than one machine needs object storage
