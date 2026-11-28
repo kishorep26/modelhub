@@ -6,9 +6,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from modelhub.db import AliasEvent, Database, ModelAlias, ModelVersion, RegisteredModel
+from modelhub.db import (
+    AliasEvent,
+    Database,
+    ModelAlias,
+    ModelVersion,
+    RegisteredModel,
+    utcnow,
+)
 from modelhub.storage import LocalArtifactStore
 
 ALIASES = ("production", "staging")
@@ -20,6 +29,34 @@ class RegistryError(Exception):
 
 class NotFound(RegistryError):
     pass
+
+
+class Conflict(RegistryError):
+    """The alias moved between read and write; the caller should re-read and retry."""
+
+
+ANY: object = object()  # sentinel: "don't check the current alias value"
+MAX_VERSION = 2**31 - 1
+
+
+def parse_ref(ref: str | int) -> int | str:
+    """A version number (1..2^31-1) or a known alias. Anything else is NotFound.
+
+    Uses isdecimal() + isascii(): str.isdigit() accepts "²", which int() then rejects.
+    """
+    if isinstance(ref, int):
+        version = ref
+    elif ref.isascii() and ref.isdecimal():
+        if len(ref) > 10:
+            raise NotFound(f"version {ref[:12]}... out of range")
+        version = int(ref)
+    elif ref in ALIASES:
+        return ref
+    else:
+        raise NotFound(f"unknown version or alias {ref[:40]!r}")
+    if not 1 <= version <= MAX_VERSION:
+        raise NotFound(f"version {version} out of range")
+    return version
 
 
 @dataclass(frozen=True)
@@ -77,7 +114,7 @@ class Registry:
                 select(func.max(ModelVersion.version)).where(ModelVersion.model_name == model_name)
             )
             version = (latest or 0) + 1
-            uri, digest = self.store.put(artifact_path, model_name, version)
+            uri, digest = self.store.put(artifact_path)
             s.add(
                 ModelVersion(
                     model_name=model_name,
@@ -93,60 +130,145 @@ class Registry:
             )
         return version
 
-    def set_alias(self, model_name: str, alias: str, version: int, actor: str = "system") -> None:
-        self._move_alias(model_name, alias, version, action="promote", actor=actor)
-
-    def rollback(self, model_name: str, alias: str, actor: str = "system") -> int:
-        """Point `alias` back to the version it held before its most recent move."""
-        with self.db.session() as s:
-            current = s.get(ModelAlias, (model_name, alias))
-            if current is None:
-                raise NotFound(f"{model_name}@{alias} is not set")
-            events = s.scalars(
-                select(AliasEvent)
-                .where(AliasEvent.model_name == model_name, AliasEvent.alias == alias)
-                .order_by(AliasEvent.id.desc())
-            ).all()
-        # Walk back through history to find the version that preceded the current one.
-        target: int | None = None
-        for ev in events:
-            if ev.to_version == current.version and ev.from_version is not None:
-                target = ev.from_version
-                break
-        if target is None:
-            raise RegistryError(f"no previous version to roll {model_name}@{alias} back to")
-        self._move_alias(model_name, alias, target, action="rollback", actor=actor)
-        return target
-
-    def _move_alias(
-        self, model_name: str, alias: str, version: int, *, action: str, actor: str
+    def set_alias(
+        self,
+        model_name: str,
+        alias: str,
+        version: int,
+        actor: str = "system",
+        expected_version: int | object | None = ANY,
     ) -> None:
-        if alias not in ALIASES:
-            raise RegistryError(f"unknown alias {alias!r}; expected one of {ALIASES}")
+        """Point `alias` at `version` (a "promote").
+
+        `expected_version` turns the move into a compare-and-swap: pass the version you
+        believe the alias currently holds (or None for "unset") and the move fails with
+        `Conflict` if someone else moved it first. No-op moves are rejected.
+        """
+        self._check_alias(alias)
         with self.db.session() as s:
-            exists = s.scalar(
-                select(ModelVersion.id).where(
-                    ModelVersion.model_name == model_name, ModelVersion.version == version
-                )
-            )
-            if exists is None:
-                raise NotFound(f"{model_name} v{version} does not exist")
-            row = s.get(ModelAlias, (model_name, alias))
-            previous = row.version if row else None
-            if row is None:
-                s.add(ModelAlias(model_name=model_name, alias=alias, version=version))
-            else:
-                row.version = version
+            self._require_version(s, model_name, version)
+            row = self._lock_alias(s, model_name, alias)
+            current = row.version if row else None
+            if expected_version is not ANY and current != expected_version:
+                raise Conflict(f"{model_name}@{alias} is v{current}, expected v{expected_version}")
+            if current == version:
+                raise RegistryError(f"{model_name}@{alias} already points at v{version}")
+            self._swap(s, model_name, alias, current, version)
             s.add(
                 AliasEvent(
-                    model_name=model_name,
-                    alias=alias,
-                    from_version=previous,
-                    to_version=version,
-                    action=action,
-                    actor=actor,
+                    model_name=model_name, alias=alias, from_version=current,
+                    to_version=version, action="promote", actor=actor,
                 )
+            )  # fmt: skip
+
+    def rollback_target(self, model_name: str, alias: str) -> tuple[int, int]:
+        """(current, target) for a rollback, without moving anything."""
+        self._check_alias(alias)
+        with self.db.session() as s:
+            row = s.get(ModelAlias, (model_name, alias))
+            if row is None:
+                raise NotFound(f"{model_name}@{alias} is not set")
+            return row.version, self._previous(s, model_name, alias, row.version)
+
+    def rollback(
+        self,
+        model_name: str,
+        alias: str,
+        actor: str = "system",
+        expected_current: int | None = None,
+    ) -> int:
+        """Undo the most recent promote of `alias` that hasn't been undone yet.
+
+        Alias history is treated as a stack: promotes push, rollbacks pop. So
+        v1 -> v2 -> v3, rollback, rollback lands on v1 (not back on v3), and a rollback
+        with nothing left to undo fails instead of toggling. Read + move happen in one
+        transaction with the alias row locked (Postgres) and a compare-and-swap update
+        (all databases), so concurrent moves cannot interleave.
+        """
+        self._check_alias(alias)
+        with self.db.session() as s:
+            row = self._lock_alias(s, model_name, alias)
+            if row is None:
+                raise NotFound(f"{model_name}@{alias} is not set")
+            current = row.version
+            if expected_current is not None and current != expected_current:
+                raise Conflict(f"{model_name}@{alias} moved to v{current} concurrently")
+            target = self._previous(s, model_name, alias, current)
+            self._require_version(s, model_name, target)
+            self._swap(s, model_name, alias, current, target)
+            s.add(
+                AliasEvent(
+                    model_name=model_name, alias=alias, from_version=current,
+                    to_version=target, action="rollback", actor=actor,
+                )
+            )  # fmt: skip
+            return target
+
+    # ---------- alias internals ----------
+    @staticmethod
+    def _check_alias(alias: str) -> None:
+        if alias not in ALIASES:
+            raise RegistryError(f"unknown alias {alias!r}; expected one of {ALIASES}")
+
+    @staticmethod
+    def _require_version(s: Session, model_name: str, version: int) -> None:
+        exists = s.scalar(
+            select(ModelVersion.id).where(
+                ModelVersion.model_name == model_name, ModelVersion.version == version
             )
+        )
+        if exists is None:
+            raise NotFound(f"{model_name} v{version} does not exist")
+
+    @staticmethod
+    def _lock_alias(s: Session, model_name: str, alias: str) -> ModelAlias | None:
+        # FOR UPDATE serialises concurrent movers on Postgres; SQLite ignores it, which
+        # is why _swap() is additionally a compare-and-swap.
+        return s.scalar(
+            select(ModelAlias)
+            .where(ModelAlias.model_name == model_name, ModelAlias.alias == alias)
+            .with_for_update()
+        )
+
+    @staticmethod
+    def _swap(s: Session, model_name: str, alias: str, current: int | None, new: int) -> None:
+        if current is None:
+            try:
+                s.add(ModelAlias(model_name=model_name, alias=alias, version=new))
+                s.flush()
+            except IntegrityError as e:  # two first-time promotes raced on the PK
+                raise Conflict(f"{model_name}@{alias} was set concurrently") from e
+            return
+        result = s.execute(
+            update(ModelAlias)
+            .where(
+                ModelAlias.model_name == model_name,
+                ModelAlias.alias == alias,
+                ModelAlias.version == current,
+            )
+            .values(version=new, updated_at=utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        if getattr(result, "rowcount", 1) != 1:
+            raise Conflict(f"{model_name}@{alias} moved concurrently; retry")
+
+    @staticmethod
+    def _previous(s: Session, model_name: str, alias: str, current: int) -> int:
+        events = s.scalars(
+            select(AliasEvent)
+            .where(AliasEvent.model_name == model_name, AliasEvent.alias == alias)
+            .order_by(AliasEvent.id)
+        ).all()
+        stack: list[int] = []
+        for ev in events:
+            if ev.action == "rollback":
+                if stack:
+                    stack.pop()
+            else:
+                stack.append(ev.to_version)
+        if len(stack) < 2 or stack[-1] != current:
+            raise RegistryError(f"no earlier version to roll {model_name}@{alias} back to")
+        return stack[-2]
 
     # ---------- reads ----------
     def list_models(self) -> list[dict[str, Any]]:
@@ -175,10 +297,11 @@ class Registry:
 
     def resolve(self, model_name: str, ref: str | int) -> int:
         """Resolve "3", 3 or "production" to a concrete version number."""
-        if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit()):
-            return int(ref)
+        parsed = parse_ref(ref)
+        if isinstance(parsed, int):
+            return parsed
         with self.db.session() as s:
-            row = s.get(ModelAlias, (model_name, str(ref)))
+            row = s.get(ModelAlias, (model_name, parsed))
             if row is None:
                 raise NotFound(f"{model_name}@{ref} is not set")
             return row.version
