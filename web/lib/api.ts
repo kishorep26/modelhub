@@ -18,7 +18,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "content-type": "application/json", "x-api-key": API_KEY, ...init?.headers },
     cache: "no-store",
-    signal: init?.signal ?? AbortSignal.timeout(10_000),
+    // Generous: a cold Vercel function may wake Neon and fetch model artifacts from Blob.
+    signal: init?.signal ?? AbortSignal.timeout(20_000),
   });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) throw new ApiError(res.status, body);

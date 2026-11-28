@@ -7,6 +7,9 @@ export const metadata: Metadata = {
   description: "A small model training, registry and serving platform.",
 };
 
+// Server-only setting (no NEXT_PUBLIC_*): read when the layout renders on the server.
+const API_DOCS_URL = process.env.MODELHUB_API_DOCS_URL;
+
 const NAV = [
   { href: "/", label: "Catalog" },
   { href: "/predict/car-price", label: "Car price" },
@@ -32,12 +35,11 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
                 {n.label}
               </Link>
             ))}
-            <a
-              href={`${process.env.NEXT_PUBLIC_API_DOCS_URL ?? "http://localhost:8000"}/docs`}
-              className="ml-auto text-sm text-zinc-500 hover:underline"
-            >
-              API docs
-            </a>
+            {API_DOCS_URL ? (
+              <a href={`${API_DOCS_URL}/docs`} className="ml-auto text-sm text-zinc-500 hover:underline">
+                API docs
+              </a>
+            ) : null}
           </nav>
         </header>
         <main className="mx-auto max-w-6xl px-4 py-8">{children}</main>
