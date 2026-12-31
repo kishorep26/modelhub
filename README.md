@@ -406,3 +406,7 @@ docs/deploy.md           Vercel deployment (steps, env vars, limits)
 docs/hosting.md          hosting options compared; Fly.io alternative
 docs/kubernetes.md       Kubernetes design, decisions and measurements
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
