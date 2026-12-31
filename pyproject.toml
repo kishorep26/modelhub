@@ -12,7 +12,10 @@ dependencies = [
   "sqlalchemy>=2.1.9",
   "psycopg[binary]>=3.3.9",
   "numpy>=2.5.5",
-  "scikit-learn>=1.9.1",
+  # One minor version only. Serving refuses a model trained with another scikit-learn minor
+  # (serving/flavors/base.py), and Vercel installs from this file, not requirements.lock.
+  # Raise the bound together with retraining and promoting every production model.
+  "scikit-learn>=1.9.1,<1.10",
   "vercel-blob>=0.6.2",
   "skops>=0.16.0",
   "pyyaml>=6.0.4",
