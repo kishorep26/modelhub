@@ -25,7 +25,10 @@ dependencies = [
 [project.optional-dependencies]
 # Training only (never installed in the Vercel function bundle: pandas alone is ~80 MB).
 train = ["pandas>=3.1.1", "pandera>=0.36.0"]
-dev = ["modelhub[train]", "pytest>=9.2.0", "pytest-cov>=7.1.0", "httpx2>=2.16.2", "ruff>=0.17.6", "mypy>=2.4.1", "types-PyYAML>=6.0.12.20261122", "pip-audit>=2.10.1", "pandas-stubs>=3.1.0.261029"]
+# S3-compatible artifact storage (AWS S3, MinIO): used by the Docker image and Kubernetes.
+# Not in the Vercel function bundle, which reads Vercel Blob.
+s3 = ["boto3>=1.45.11"]
+dev = ["modelhub[train,s3]", "pytest>=9.2.0", "pytest-cov>=7.1.0", "httpx2>=2.16.2", "ruff>=0.17.6", "mypy>=2.4.1", "types-PyYAML>=6.0.12.20261122", "pip-audit>=2.10.1", "pandas-stubs>=3.1.0.261029"]
 
 [project.scripts]
 modelhub = "modelhub.cli:main"

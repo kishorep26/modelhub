@@ -18,7 +18,7 @@ from modelhub.db import (
     RegisteredModel,
     utcnow,
 )
-from modelhub.storage import BlobArtifactStore, LocalArtifactStore
+from modelhub.storage import AnyArtifactStore
 
 ALIASES = ("production", "staging")
 
@@ -76,7 +76,7 @@ class VersionInfo:
 
 
 class Registry:
-    def __init__(self, db: Database, store: LocalArtifactStore | BlobArtifactStore) -> None:
+    def __init__(self, db: Database, store: AnyArtifactStore) -> None:
         self.db = db
         self.store = store
 

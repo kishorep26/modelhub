@@ -47,10 +47,16 @@ class Settings(BaseSettings):
 
     # Artifact storage. "vercel_blob" uses a private Vercel Blob store (BLOB_READ_WRITE_TOKEN
     # or BLOB_STORE_ID + OIDC on Vercel); verified bytes are cached under blob_cache_dir.
-    storage_backend: Literal["local", "vercel_blob"] = "local"
+    # "s3" is any S3-compatible object store (AWS S3, MinIO, R2); credentials come from
+    # boto3's default chain. It is what a multi-replica (Kubernetes) deployment uses.
+    storage_backend: Literal["local", "vercel_blob", "s3"] = "local"
     artifact_root: Path = Path("artifacts")
-    blob_prefix: str = "modelhub"
+    blob_prefix: str = "modelhub"  # key prefix for both object-store backends
     blob_cache_dir: Path = Path("/tmp/modelhub-artifacts")
+    s3_bucket: str = ""
+    s3_endpoint_url: str | None = None  # e.g. http://minio:9000; unset for AWS S3
+    s3_region: str | None = None
+    s3_path_style: bool = False  # MinIO needs path-style addressing
 
     # Serverless mode (Vercel Functions): no lifespan or background threads are relied on.
     # Startup work happens lazily on the first request; prediction logs are written inline.
