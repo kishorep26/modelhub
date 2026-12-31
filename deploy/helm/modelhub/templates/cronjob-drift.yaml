@@ -1,0 +1,51 @@
+{{- if .Values.drift.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "modelhub.fullname" . }}-drift
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: drift
+spec:
+  schedule: {{ .Values.drift.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "modelhub.labels" . | nindent 12 }}
+            app.kubernetes.io/component: drift
+            {{- include "modelhub.clientLabel" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "modelhub.serviceAccountName" . }}
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "modelhub.podSecurityContext" . | nindent 12 }}
+          containers:
+            {{- range .Values.drift.models }}
+            - name: drift-{{ . | lower | replace "_" "-" }}
+              image: {{ include "modelhub.image" $ }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: ["modelhub", "drift", "--model", {{ . | quote }}]
+              {{- include "modelhub.env" $ | nindent 14 }}
+              securityContext:
+                {{- include "modelhub.containerSecurityContext" $ | nindent 16 }}
+              volumeMounts:
+                {{- include "modelhub.scratchMounts" $ | nindent 16 }}
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 384Mi }
+            {{- end }}
+          volumes:
+            {{- include "modelhub.scratchVolumes" . | nindent 12 }}
+{{- end }}

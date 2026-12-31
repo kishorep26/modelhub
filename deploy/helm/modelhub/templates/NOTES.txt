@@ -1,0 +1,14 @@
+ModelHub {{ .Chart.AppVersion }} is installed as release "{{ .Release.Name }}".
+
+Reach the API from your machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "modelhub.fullname" . }}-api 8000:{{ .Values.service.port }}
+  curl http://localhost:8000/readyz
+
+{{- if .Values.bootstrap.enabled }}
+
+Models are trained and registered by a Job; on a new install that takes about a minute:
+  kubectl -n {{ .Release.Namespace }} wait --for=condition=complete job/{{ include "modelhub.fullname" . }}-bootstrap-{{ .Release.Revision }} --timeout=5m
+{{- end }}
+
+Check the release end to end (health, readiness, one prediction):
+  helm -n {{ .Release.Namespace }} test {{ .Release.Name }}

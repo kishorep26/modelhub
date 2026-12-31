@@ -1,0 +1,110 @@
+{{- if .Values.objectStore.enabled }}
+# Demo dependency: Versity S3 Gateway serving a directory as an S3 bucket. Use a real
+# object store (s3.*) for anything you care about.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "modelhub.fullname" . }}-objectstore
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: objectstore
+spec:
+  ports:
+    - name: s3
+      port: 7070
+      targetPort: s3
+  selector:
+    {{- include "modelhub.selectorLabels" (dict "root" . "component" "objectstore") | nindent 4 }}
+---
+{{- if .Values.objectStore.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "modelhub.fullname" . }}-objectstore
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: objectstore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.objectStore.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.objectStore.persistence.size }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "modelhub.fullname" . }}-objectstore
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: objectstore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # one writer on a ReadWriteOnce volume
+  selector:
+    matchLabels:
+      {{- include "modelhub.selectorLabels" (dict "root" . "component" "objectstore") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "modelhub.labels" . | nindent 8 }}
+        app.kubernetes.io/component: objectstore
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "modelhub.podSecurityContext" . | nindent 8 }}
+      initContainers:
+        # A bucket is a top-level directory in the gateway's root.
+        - name: create-bucket
+          image: {{ .Values.objectStore.image }}
+          command: ["mkdir", "-p", {{ printf "/data/%s" .Values.s3.bucket | quote }}]
+          securityContext:
+            {{- include "modelhub.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: objectstore
+          image: {{ .Values.objectStore.image }}
+          args: ["--port", ":7070", "--health", "/health", "--region", {{ .Values.s3.region | quote }}, "posix", "/data"]
+          env:
+            - name: ROOT_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ include "modelhub.secretName" . }}, key: s3-access-key }
+            - name: ROOT_SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ include "modelhub.secretName" . }}, key: s3-secret-key }
+          ports:
+            - name: s3
+              containerPort: 7070
+          readinessProbe:
+            httpGet: { path: /health, port: s3 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: s3 }
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            {{- include "modelhub.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.objectStore.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          {{- if .Values.objectStore.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "modelhub.fullname" . }}-objectstore
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}

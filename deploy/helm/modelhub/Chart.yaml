@@ -1,0 +1,10 @@
+apiVersion: v2
+name: modelhub
+description: ModelHub API (model registry + serving) with optional demo Postgres and S3-compatible object store
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/kishorep26/modelhub
+sources:
+  - https://github.com/kishorep26/modelhub

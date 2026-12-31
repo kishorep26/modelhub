@@ -1,0 +1,55 @@
+{{- if .Values.bootstrap.enabled }}
+# Trains, gates, registers and promotes any model without a loadable production version.
+# It is idempotent, so there is one Job per release revision; finished Jobs clean
+# themselves up. The API does not wait for it: pods are Ready as soon as they start and
+# pick the models up when they appear.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "modelhub.fullname" . }}-bootstrap-{{ .Release.Revision }}
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bootstrap
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "modelhub.labels" . | nindent 8 }}
+        app.kubernetes.io/component: bootstrap
+        {{- include "modelhub.clientLabel" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ include "modelhub.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "modelhub.podSecurityContext" . | nindent 8 }}
+      {{- if eq .Values.migrations.mode "initContainer" }}
+      initContainers:
+        {{- include "modelhub.migrateInitContainer" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: bootstrap
+          image: {{ include "modelhub.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - modelhub
+            - bootstrap
+            {{- range .Values.bootstrap.configs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- include "modelhub.env" . | nindent 10 }}
+          securityContext:
+            {{- include "modelhub.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            {{- include "modelhub.scratchMounts" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}
+      volumes:
+        {{- include "modelhub.scratchVolumes" . | nindent 8 }}
+{{- end }}

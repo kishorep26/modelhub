@@ -5,9 +5,17 @@ ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
 RUN python -m venv /venv
 COPY requirements.lock pyproject.toml ./
-COPY src ./src
+# Dependencies first, against an empty package, so this slow layer is rebuilt only when
+# the lock file or pyproject changes and not on every code change.
 # requirements.lock pins every transitive version; only runtime deps are installed.
-RUN /venv/bin/pip install -c requirements.lock ".[train,s3]"
+RUN mkdir -p src/modelhub && touch src/modelhub/__init__.py \
+    && /venv/bin/pip install -c requirements.lock ".[train,s3]" \
+    && /venv/bin/pip uninstall -y modelhub \
+    && rm -rf build src
+# (build/ must go: setuptools would reuse its copy of the placeholder __init__.py,
+# because the real file copied below has an older timestamp.)
+COPY src ./src
+RUN /venv/bin/pip install --no-deps .
 
 # ---- runtime ----
 FROM python:3.14.10-slim

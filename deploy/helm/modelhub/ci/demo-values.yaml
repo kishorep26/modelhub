@@ -1,0 +1,14 @@
+# Values used by `helm lint`, by CI and by `make k8s-up`: the whole stack in one release.
+# The secrets here are throwaway test values. `make k8s-up` replaces them with random ones.
+postgres:
+  enabled: true
+  password: ci-postgres-password
+objectStore:
+  enabled: true
+secrets:
+  keyPepper: ci-pepper-not-for-production
+  # "loadtest" is not a trusted proxy key, so it has only the per-key limit.
+  bootstrapApiKeys: "web:ci-predict-key:predict,ops:ci-admin-key:admin,loadtest:ci-loadtest-key:predict"
+  metricsToken: ci-metrics-token
+  s3AccessKey: ci-access-key
+  s3SecretKey: ci-secret-key-0123456789

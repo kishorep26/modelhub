@@ -1,0 +1,181 @@
+# ModelHub Helm chart values.
+#
+# The API is stateless: model artifacts live in an S3-compatible bucket and everything
+# else in Postgres, so replicas can be added, removed and replaced freely.
+#
+# For a real environment, point `database.url` and `s3.*` at managed services and keep
+# `postgres.enabled` / `objectStore.enabled` false. The two bundled dependencies exist
+# so the whole thing can be brought up on a laptop cluster or in CI with one command;
+# they are single-replica and not meant for production data.
+
+image:
+  repository: modelhub-api
+  tag: ""            # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ---- API -------------------------------------------------------------------------
+replicaCount: 2      # ignored while autoscaling.enabled is true
+
+autoscaling:
+  enabled: true      # needs metrics-server in the cluster
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  scaleDownStabilizationSeconds: 120
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi    # no CPU limit on purpose: a CPU limit throttles prediction latency
+
+# One pod may be down for voluntary disruptions (node drain, upgrade).
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Seconds a terminating pod keeps serving before it gets SIGTERM, so load balancers and
+# kube-proxy stop sending it new requests first. This is what makes rollouts lossless.
+preStopSleepSeconds: 5
+terminationGracePeriodSeconds: 30
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: modelhub.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+serviceAccount:
+  create: true
+  annotations: {}    # e.g. eks.amazonaws.com/role-arn for S3 access without static keys
+  name: ""
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Non-secret settings (see src/modelhub/config.py). Rendered into a ConfigMap.
+config:
+  env: prod
+  corsOrigins: '["http://localhost:3000"]'
+  # "database" keeps rate-limit buckets in Postgres so a limit holds across replicas.
+  rateLimitBackend: database
+  rateLimitPerMinute: 120
+  rateLimitBurst: 30
+  logPredictions: true
+  otelEndpoint: ""   # e.g. http://otel-collector:4318 ; empty disables tracing export
+  extraEnv: {}       # any other MODELHUB_* settings, as NAME: "value"
+
+# Schema migrations. "initContainer": every API pod runs `modelhub db upgrade` before it
+# starts; a Postgres advisory lock makes concurrent runs safe, and pods that find the
+# schema at head start immediately. "none": you run migrations yourself.
+migrations:
+  mode: initContainer
+  waitSeconds: 120
+
+# ---- Secrets ---------------------------------------------------------------------
+# Either set `existingSecret` to a Secret you manage (recommended: created by Terraform,
+# External Secrets, Sealed Secrets...) with the keys listed below, or fill in `secrets`
+# and the chart creates one. Never commit real values.
+#   database-url, key-pepper, bootstrap-api-keys, metrics-token,
+#   s3-access-key, s3-secret-key, postgres-password (only if postgres.enabled)
+existingSecret: ""
+secrets:
+  keyPepper: ""
+  bootstrapApiKeys: ""   # "name:secret:role,..." (role = admin|predict)
+  metricsToken: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+
+database:
+  # External Postgres. Ignored while postgres.enabled is true.
+  url: ""                # postgresql://user:pass@host:5432/dbname
+
+s3:
+  bucket: modelhub
+  prefix: modelhub
+  region: us-east-1
+  # Ignored while objectStore.enabled is true. Leave empty for AWS S3.
+  endpointUrl: ""
+  pathStyle: false
+
+# ---- Jobs ------------------------------------------------------------------------
+# Trains, gates, registers and promotes any model that has no loadable production
+# version. Idempotent, so it runs on every release and normally exits in seconds.
+bootstrap:
+  enabled: true
+  configs:
+    - configs/car_price.yaml
+    - configs/school_recommender.yaml
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+
+drift:
+  enabled: true
+  schedule: "50 10 * * *"
+  models:
+    - car-price
+    - school-recommender
+
+# ---- Monitoring ------------------------------------------------------------------
+metrics:
+  serviceMonitor:
+    enabled: false     # needs the Prometheus Operator CRDs
+    interval: 30s
+    labels: {}
+
+# ---- Network policy ---------------------------------------------------------------
+# Only the API accepts traffic from outside the release; Postgres and the object store
+# accept it only from the release's own pods. Enforced only by CNIs that implement
+# NetworkPolicy (Calico, Cilium...).
+networkPolicy:
+  enabled: false
+
+# ---- Bundled demo dependencies ----------------------------------------------------
+postgres:
+  enabled: false
+  image: postgres:18.7
+  password: ""           # required when enabled and existingSecret is empty
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+objectStore:
+  enabled: false
+  image: versity/versitygw:v1.12.0   # S3 gateway over a plain directory
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

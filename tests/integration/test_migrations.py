@@ -88,8 +88,8 @@ def test_concurrent_upgrades_on_an_empty_database_all_succeed() -> None:
             )
             for _ in range(6)
         ]
-        results = [(p.wait(timeout=120), p.stderr.read() if p.stderr else "") for p in procs]
-        assert [code for code, _ in results] == [0] * 6, [err[-400:] for _, err in results]
+        errors = [p.communicate(timeout=120)[1] for p in procs]  # also closes the pipes
+        assert [p.returncode for p in procs] == [0] * 6, [err[-400:] for err in errors]
         engine = create_engine(url)
         try:
             with engine.connect() as c:

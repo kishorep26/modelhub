@@ -1,0 +1,62 @@
+# `helm test <release>`: checks health, readiness and one real prediction through the
+# Service, using the release's own predict key.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "modelhub.fullname" . }}-smoke
+  labels:
+    {{- include "modelhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- include "modelhub.podSecurityContext" . | nindent 4 }}
+  containers:
+    - name: smoke
+      image: {{ include "modelhub.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      env:
+        - name: API
+          value: {{ printf "http://%s-api:%v" (include "modelhub.fullname" .) .Values.service.port | quote }}
+        - name: KEYS
+          valueFrom:
+            secretKeyRef: { name: {{ include "modelhub.secretName" . }}, key: bootstrap-api-keys }
+      command:
+        - python
+        - -c
+        - |
+          import json, os, sys, time, urllib.request, urllib.error
+          api = os.environ["API"]
+          key = next(s.split(":")[1] for s in os.environ["KEYS"].split(",") if s.endswith(":predict"))
+          def call(path, body=None):
+              req = urllib.request.Request(api + path, data=json.dumps(body).encode() if body else None,
+                                           headers={"X-API-Key": key, "content-type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, json.loads(r.read())
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()[:300]
+          assert call("/healthz")[0] == 200
+          status, ready = call("/readyz")
+          assert status == 200 and ready["database"] is True, ready
+          # The bootstrap Job may still be training on a fresh install: wait for the model.
+          body = {"school_name": "Accelerated Learning Center", "k": 2}
+          deadline = time.time() + 240
+          while True:
+              status, out = call("/models/school-recommender/versions/production/predict", body)
+              if status == 200:
+                  break
+              if time.time() > deadline:
+                  sys.exit(f"prediction never succeeded: {status} {out}")
+              time.sleep(5)
+          assert len(out["prediction"]["matches"]) == 2, out
+          print("smoke test passed: health, readiness and a prediction through the Service")
+      securityContext:
+        {{- include "modelhub.containerSecurityContext" . | nindent 8 }}
+      resources:
+        requests: { cpu: 25m, memory: 64Mi }
+        limits: { memory: 128Mi }
