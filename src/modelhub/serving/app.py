@@ -99,20 +99,32 @@ class State:
                 name, secret, role = spec.split(":", 2)
                 # insert-if-absent: a restart must not undo a CLI rotation/revocation
                 self.keys.ensure(name, role, secret)
-            # Warm the cache so the first real request doesn't pay deserialisation cost. A
-            # broken artifact must not stop the process: it is reported by /readyz instead.
-            for m in self.registry.list_models():
-                for alias in s.preload_aliases:
-                    if alias in m["aliases"]:
-                        try:
-                            self.cache.get(m["name"], alias)
-                        except (ModelUnavailable, RegistryUnavailable) as e:
-                            log.error("could not preload %s@%s: %s", m["name"], alias, e)
-            M.MODELS_LOADED.set(len(self.cache.loaded()))
+            # A container warms the cache here, so its first prediction doesn't pay for the
+            # artifact download and deserialisation. A serverless cold start does not: most
+            # first requests are registry reads (the catalog page), and loading every
+            # production model before answering one made a cold visit take about 10 s.
+            # There a model loads on its first prediction, or earlier through POST /warm.
             if not s.serverless:
+                self.preload()
                 self.log_writer.start()
             self.ready = True
             log.info("modelhub api ready; loaded=%s", self.cache.loaded())
+
+    def preload(self) -> list[tuple[str, int]]:
+        """Load the model behind every preload alias (a no-op for ones already cached).
+
+        A broken artifact must not stop the process: it is logged and reported by /readyz.
+        """
+        for m in self.registry.list_models():
+            for alias in self.settings.preload_aliases:
+                if alias in m["aliases"]:
+                    try:
+                        self.cache.get(m["name"], alias)
+                    except (ModelUnavailable, RegistryUnavailable) as e:
+                        log.error("could not preload %s@%s: %s", m["name"], alias, e)
+        loaded = self.cache.loaded()
+        M.MODELS_LOADED.set(len(loaded))
+        return loaded
 
 
 def _version_dict(v: VersionInfo, full: bool = False) -> dict[str, Any]:
@@ -271,7 +283,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         A database outage is reported as `degraded` with 200: cached models and aliases
         keep serving, and with a single always-on machine (see deploy/fly.toml) failing
         this check would take the only instance out of rotation and turn a partial
-        outage into a full one.
+        outage into a full one. In serverless mode models load on first use, so an empty
+        `models_loaded` is normal there and not a fault.
         """
         checks: dict[str, Any] = {"startup_complete": state.ready}
         try:
@@ -282,9 +295,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["database"] = False
             checks["database_error"] = type(e).__name__
         checks["models_loaded"] = [f"{n}:v{v}" for n, v in state.cache.loaded()]
-        healthy = checks["database"] and bool(checks["models_loaded"])
+        healthy = checks["database"] and (bool(checks["models_loaded"]) or settings.serverless)
         checks["status"] = "ok" if healthy else "degraded"
         return JSONResponse(checks, status_code=200 if state.ready else 503)
+
+    @app.post("/warm", tags=["ops"])
+    def warm(p: Annotated[Principal, Depends(principal)]) -> dict[str, list[str]]:
+        """Load the production models now, if this instance hasn't yet. Idempotent.
+
+        For serverless deployments, which skip the startup preload: the web app calls this
+        when a visitor arrives, so a cold instance loads the model while they fill in the
+        form and not after they press Predict.
+        """
+        return {"models_loaded": [f"{n}:v{v}" for n, v in state.preload()]}
 
     @app.get("/metrics", tags=["ops"], include_in_schema=False)
     def prometheus_metrics(

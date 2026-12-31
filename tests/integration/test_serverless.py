@@ -45,6 +45,37 @@ def test_starts_lazily_without_lifespan_and_logs_inline(platform: dict[str, Any]
     assert app.state.modelhub.log_writer._thread is None  # no background thread
 
 
+def test_cold_instance_answers_registry_reads_without_loading_models(
+    platform: dict[str, Any],
+) -> None:
+    app = create_app(serverless(platform))
+    c = TestClient(app)
+    cache = app.state.modelhub.cache
+    models = c.get("/models", headers=P)
+    assert models.status_code == 200 and {m["name"] for m in models.json()} == {
+        "car-price", "school-recommender"}  # fmt: skip
+    assert c.get("/models/car-price/versions/production", headers=P).status_code == 200
+    assert cache.loaded() == [], "a catalog read must not download or deserialize a model"
+    ready = c.get("/readyz").json()
+    assert ready["status"] == "ok" and ready["models_loaded"] == []  # lazy, not degraded
+    # the first prediction loads just the model it needs
+    assert c.post(PREDICT, json=CAR, headers=P).status_code == 200
+    assert [name for name, _ in cache.loaded()] == ["car-price"]
+
+
+def test_warm_loads_the_production_models_ahead_of_the_first_prediction(
+    platform: dict[str, Any],
+) -> None:
+    app = create_app(serverless(platform))
+    c = TestClient(app)
+    assert c.post("/warm").status_code == 401  # needs a key, like every other route
+    r = c.post("/warm", headers=P)
+    assert r.status_code == 200
+    assert set(r.json()["models_loaded"]) == {"car-price:v1", "school-recommender:v1"}
+    assert c.post("/warm", headers=P).json() == r.json()  # idempotent
+    assert len(app.state.modelhub.cache.loaded()) == 2
+
+
 def test_database_rate_limit_is_shared_across_instances(platform: dict[str, Any]) -> None:
     settings = serverless(platform, rate_limit_burst=2, rate_limit_per_minute=1,
                           trusted_proxy_keys=[])  # fmt: skip

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
-from sklearn.pipeline import Pipeline
 
-from modelhub.explain import ForestExplainer, grouped_contributions, original_feature_groups
 from modelhub.serving.flavors.base import check_compatibility, safe_loads
 from modelhub.tenants.car_price import (
     FEATURES,
@@ -16,12 +14,19 @@ from modelhub.tenants.car_price import (
     encode_items,
 )
 
+if TYPE_CHECKING:
+    from sklearn.pipeline import Pipeline
+
 
 class LoadedCarPrice:
     input_model: type[BaseModel] = CarFeatures
     output_model: type[BaseModel] = CarPrediction
 
     def __init__(self, pipeline: Pipeline, metadata: dict[str, Any]) -> None:
+        # scikit-learn (through modelhub.explain) is imported when a model is loaded, not
+        # when the app starts: see safe_loads.
+        from modelhub.explain import ForestExplainer, grouped_contributions, original_feature_groups
+
         self.pipeline = pipeline
         # Categories seen in this version's *training split*. The schema's Literal lists
         # every value in the dataset, but e.g. a make that only appears in test rows (or
@@ -33,6 +38,7 @@ class LoadedCarPrice:
         self.forest = pipeline.named_steps["model"]
         self.groups = original_feature_groups(self.pre, FEATURES)
         self.explainer = ForestExplainer(self.forest)
+        self._grouped_contributions = grouped_contributions
 
     def check(self, items: list[Any]) -> list[dict[str, Any]]:
         errors = []
@@ -58,7 +64,8 @@ class LoadedCarPrice:
             return [CarPrediction(predicted_price=round(float(p), 2)) for p in preds]
         base, contrib = self.explainer.contributions(self.pre.transform(frame))
         out: list[BaseModel] = []
-        for p, b, row in zip(preds, base, grouped_contributions(contrib, self.groups), strict=True):
+        rows = self._grouped_contributions(contrib, self.groups)
+        for p, b, row in zip(preds, base, rows, strict=True):
             ranked = sorted(row.items(), key=lambda kv: -abs(kv[1]))
             out.append(
                 CarPrediction(

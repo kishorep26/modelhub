@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-import skops.io as sio
 from pydantic import BaseModel
 
 from modelhub.tenants import runtime_fingerprint, schema_fingerprint
@@ -22,6 +21,11 @@ class ArtifactIncompatible(RuntimeError):
 
 def safe_loads(data: bytes, name: str = "artifact") -> Any:
     """Type-scan and deserialize the *same* bytes the caller already hash-verified."""
+    # Imported here, not at the top of the module: skops pulls in scikit-learn, about a
+    # second of import time that a cold serverless instance answering a registry read
+    # should not pay. tests/unit/test_cold_start.py keeps it that way.
+    import skops.io as sio
+
     untrusted = set(sio.get_untrusted_types(data=data))
     unexpected = untrusted - TRUSTED_TYPES
     if unexpected:
