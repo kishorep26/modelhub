@@ -42,9 +42,10 @@ export function Bar({ value, max, signed = false }: { value: number; max: number
 export function ApiUnavailable() {
   return (
     <Card className="border-amber-300 dark:border-amber-700">
-      <p className="font-medium">The ModelHub API is not reachable right now.</p>
+      <p className="font-medium">The ModelHub API did not answer.</p>
       <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-        Start it with <code className="font-mono">docker compose up</code> or{" "}
+        On the hosted demo it is probably waking up: refresh in a few seconds. Running it
+        yourself? Start the API with <code className="font-mono">docker compose up</code> or{" "}
         <code className="font-mono">uvicorn modelhub.serving.main:app</code>, then refresh.
       </p>
     </Card>

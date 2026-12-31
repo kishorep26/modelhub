@@ -1,7 +1,6 @@
 import Link from "next/link";
-import { connection } from "next/server";
 import { ApiUnavailable, Badge, Card, PageTitle } from "@/components/ui";
-import { tryApi } from "@/lib/api";
+import { registryRead } from "@/lib/api";
 import { KEY_METRICS, num } from "@/lib/format";
 import type { ModelSummary } from "@/lib/types";
 
@@ -10,9 +9,11 @@ const TRY_LINK: Record<string, string> = {
   "school-recommender": "/predict/schools",
 };
 
+// Prerendered, refreshed in the background (lib/api.ts: REGISTRY_TTL_SECONDS).
+export const revalidate = 300;
+
 export default async function CatalogPage() {
-  await connection();
-  const models = await tryApi<ModelSummary[]>("/models");
+  const models = await registryRead<ModelSummary[]>("/models");
   return (
     <>
       <PageTitle

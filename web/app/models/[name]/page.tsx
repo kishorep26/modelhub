@@ -1,12 +1,31 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { ApiError, api, tryApi } from "@/lib/api";
-import { Bar, Badge, Card, PageTitle } from "@/components/ui";
+import { ApiError, registryRead } from "@/lib/api";
+import { ApiUnavailable, Bar, Badge, Card, PageTitle } from "@/components/ui";
 import { label, num, shortSha } from "@/lib/format";
-import type { AliasEvent, VersionDetail, VersionSummary } from "@/lib/types";
+import type { AliasEvent, ModelSummary, VersionDetail, VersionSummary } from "@/lib/types";
 import { VersionCompare } from "./compare";
 
 type Props = { params: Promise<{ name: string }> };
+
+// Prerendered, refreshed in the background (lib/api.ts: REGISTRY_TTL_SECONDS).
+export const revalidate = 300;
+
+/** Build a page for each registered model; any other name is rendered on its first visit. */
+export async function generateStaticParams(): Promise<{ name: string }[]> {
+  const models = await registryRead<ModelSummary[]>("/models").catch(() => null);
+  return (models ?? []).map((m) => ({ name: m.name }));
+}
+
+/** A secondary read: the page still renders without it if the API says 404. */
+async function optional<T>(read: Promise<T | null>): Promise<T | null> {
+  try {
+    return await read;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return { title: (await params).name };
@@ -14,17 +33,18 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function ModelPage({ params }: Props) {
   const { name } = await params;
-  let versions: VersionSummary[];
+  let versions: VersionSummary[] | null;
   try {
-    versions = await api<VersionSummary[]>(`/models/${encodeURIComponent(name)}/versions`);
+    versions = await registryRead<VersionSummary[]>(`/models/${encodeURIComponent(name)}/versions`);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) notFound();
     throw e;
   }
+  if (versions === null) return <ApiUnavailable />;
   const prodRef = versions.find((v) => v.aliases.includes("production"))?.version ?? versions[0]?.version;
   const [detail, history] = await Promise.all([
-    prodRef ? tryApi<VersionDetail>(`/models/${name}/versions/${prodRef}`) : null,
-    tryApi<AliasEvent[]>(`/models/${name}/aliases/history`),
+    prodRef ? optional(registryRead<VersionDetail>(`/models/${name}/versions/${prodRef}`)) : null,
+    optional(registryRead<AliasEvent[]>(`/models/${name}/aliases/history`)),
   ]);
   const importance = detail?.permutation_importance ?? [];
   const maxImp = Math.max(0, ...importance.map((i) => i.importance));

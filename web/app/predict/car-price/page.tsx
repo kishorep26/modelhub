@@ -1,19 +1,22 @@
 import type { Metadata } from "next";
-import { connection } from "next/server";
 import { ApiUnavailable, PageTitle } from "@/components/ui";
-import { tryApi } from "@/lib/api";
+import { WarmApi } from "@/components/warm-api";
+import { registryRead } from "@/lib/api";
 import type { CarFeatureSpec, VersionDetail } from "@/lib/types";
 import { CarForm } from "./form";
+
+// Prerendered, refreshed in the background (lib/api.ts: REGISTRY_TTL_SECONDS).
+export const revalidate = 300;
 
 export const metadata: Metadata = { title: "Car price" };
 
 export default async function CarPricePage() {
-  await connection();
-  const v = await tryApi<VersionDetail>("/models/car-price/versions/production");
+  const v = await registryRead<VersionDetail>("/models/car-price/versions/production");
   const spec = v?.feature_spec as CarFeatureSpec | null | undefined;
   const mae = Math.round(v?.metrics.test_mae ?? 0).toLocaleString("en-US");
   return (
     <>
+      <WarmApi />
       <PageTitle
         title="Car price estimator"
         subtitle={
