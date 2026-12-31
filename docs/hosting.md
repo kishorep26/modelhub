@@ -1,10 +1,10 @@
-# Hosting options (configured, not deployed)
+# Hosting options
 
-> **Current plan: the free Vercel path in [deploy.md](deploy.md)** (Next.js + Python
-> Function on Vercel, Neon Postgres, Vercel Blob). This page compares the options and
-> documents the always-on Fly.io alternative, which is still configured
-> (`deploy/fly.toml`, `Dockerfile`) for anyone who wants Prometheus/Grafana and zero cold
-> starts for a few dollars a month.
+> **Deployed: the free Vercel path in [deploy.md](deploy.md)** (Next.js + Python
+> Function on Vercel, Neon Postgres, Vercel Blob), live since 2026-11-28. This page
+> compares the options and documents the always-on Fly.io alternative, which is configured
+> (`deploy/fly.toml`, `Dockerfile`) but not deployed, for anyone who wants
+> Prometheus/Grafana and zero cold starts for a few dollars a month.
 
 ## The problem
 
@@ -19,7 +19,7 @@ recruiter makes.
 |---|---|---|---|
 | Render free (status quo) | 30–60 s after idle | free | the problem we are solving |
 | Render free + external "keep-alive" pinger | none, mostly | free | works against the spirit of the free tier; pings can lapse; not chosen |
-| **Vercel Functions + Neon + Blob (free, now the chosen demo path: [deploy.md](deploy.md))** | each cold instance re-imports scikit-learn (~1.2 s locally) and fetches artifacts from Blob; unmeasured on Vercel | free tier | per-instance state is the catch: rate limits moved to Postgres, startup made lazy, logs written inline, `/metrics` doesn't aggregate. The earlier `render-to-vercel/` port broke on sklearn-version-pinned pickles; skops + version fingerprints address that |
+| **Vercel Functions + Neon + Blob (free, now the chosen demo path: [deploy.md](deploy.md))** | pages are prerendered, so they don't wait on it; a cold instance answers registry reads after a 0.45 s import (locally), and imports scikit-learn and fetches an artifact from Blob on the first prediction or background warm-up. One first visit measured on Vercel before that change: 11.3 s | free tier | per-instance state is the catch: rate limits moved to Postgres, startup made lazy, logs written inline, `/metrics` doesn't aggregate. The earlier `render-to-vercel/` port broke on sklearn-version-pinned pickles; skops + version fingerprints address that |
 | Export models to ONNX and run in the browser/edge | none | free | removes the platform this project is about (registry, logging, auth); the KNN recommender also needs the catalogue |
 | Vercel (web) + Fly.io API with one always-on machine + managed Postgres | none for the API | a small monthly cost for one shared-cpu 512 MB machine and a 1 GB volume (check fly.io/pricing) | the paid alternative, documented below |
 

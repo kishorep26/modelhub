@@ -1,9 +1,11 @@
 # Deploying ModelHub as a free public demo on Vercel
 
-Status: **prepared and simulated locally, not yet deployed.** Everything below was checked
-against Vercel's documentation on 2026-11-28, and the serving path was exercised in a local
-simulation (see "Local simulation" at the end). Vercel's actual cold starts, Neon's wake-up
-time and real Blob latency have not been measured.
+Status: **live since 2026-11-28**: web <https://modelhub-web-theta.vercel.app>, API
+<https://modelhub-api-pi.vercel.app/docs>. Everything below was checked against Vercel's
+documentation on 2026-11-28, and the serving path was first exercised in a local simulation
+(see "Local simulation" at the end). On Vercel, one first visit after idle has been timed
+(11.3 s on 2026-12-30, before the lazy start below); Neon's wake-up time and Blob latency
+have not been measured separately.
 
 ## Shape
 
@@ -51,9 +53,18 @@ the plain `[project] dependencies` and nothing on the serving path needs an extr
 
 ## How serving works on Vercel
 
-- **Startup is lazy.** The first request on a new instance creates keys (insert-if-absent),
-  resolves the `production` aliases, downloads and verifies the artifacts, and loads them.
-  Nothing relies on ASGI lifespan events or background threads (`MODELHUB_SERVERLESS=true`).
+- **Startup is lazy.** The first request on a new instance creates keys (insert-if-absent)
+  and is answered straight away. Models are not loaded at startup: each one is downloaded,
+  verified and loaded on its first prediction, or ahead of it by `POST /warm`, which the
+  web app sends in the background as soon as a visitor arrives. scikit-learn is imported
+  at that point too, not when the app module is. Nothing relies on ASGI lifespan events or
+  background threads (`MODELHUB_SERVERLESS=true`).
+- **The web app's registry pages don't call the API per request.** The catalog, model
+  pages and both prediction forms are prerendered and refreshed in the background every
+  5 minutes; a failed refresh keeps the last good page. `next build` on Vercel reads the
+  registry through `MODELHUB_API_URL`, so the API project should be deployed first. If the
+  API can't be reached during a build, the pages are built with a placeholder and fill in
+  on their first refresh.
 - **Artifacts** are read from a *private* Blob store under content-addressed pathnames
   (`modelhub/sha256/<digest>/model.skops`). Every read is checked against the SHA-256 in the
   registry before skops deserializes it, and the verified bytes are cached under `/tmp`.
@@ -175,13 +186,16 @@ vercel env add MODELHUB_API_DOCS_URL production  # optional: https://<api>.verce
 vercel deploy --prod
 ```
 
-There are no `NEXT_PUBLIC_*` variables. The key is only read by server components and the
-`/api/predict/[model]` route handler, which forwards nothing but predictions for the two
-models on their `production` alias.
+There are no `NEXT_PUBLIC_*` variables. The key is only read by server components and two
+route handlers: `/api/predict/[model]`, which forwards nothing but predictions for the two
+models on their `production` alias, and `/api/warm`, which forwards the warm-up call (no
+input, no output, at most one per 30 s per instance).
 
 ### 5. After deploying
 
-- `vercel logs` on the API: look for `modelhub api ready; loaded=[...]` on the first request.
+- `vercel logs` on the API: look for `modelhub api ready; loaded=[]` on the first request
+  (an empty list is expected: models load on first use), then `loaded car-price v…` after
+  the first warm-up or prediction.
 - Cron runs once a day. To trigger it by hand:
   `curl -H "Authorization: Bearer $CRON_SECRET" https://<api>.vercel.app/cron/daily`.
 - Rotate the web key:
@@ -192,13 +206,13 @@ models on their `production` alias.
 
 ## Known gaps
 
-- Not deployed. The first real deployment may surface platform issues the simulation can't.
-  Examples: how Vercel builds the pyproject project, OIDC-only Blob credentials, and the real
-  cold-start time.
-- Cold start = Python imports (~1.2 s locally once bytecode is cached; 12 s the very first
-  time, while `.pyc` files are written, which Vercel's build is supposed to do ahead of time)
-  + Neon wake-up (sub-second according to Neon; not verified here) + downloading two artifacts from Blob. Unmeasured
-  on Vercel.
+- Cold start of a registry read = Python imports without scikit-learn (0.45 s locally) +
+  Neon wake-up (sub-second according to Neon; not verified here). The first prediction or
+  warm-up on a new instance adds the scikit-learn import (about 1 s locally) and the
+  download of the artifact from Blob. Only the total before the lazy start has been
+  measured on Vercel (11.3 s for a first visit, one sample).
+- After a promote or rollback, the prerendered web pages can show the previous version's
+  metrics and form choices for up to 5 minutes. Predictions use the current alias.
 - Per-visitor limits key on the IP Vercel reports. Visitors behind one NAT share a bucket.
 - Rate limiting costs one database round trip per prediction, and fails open if Neon is
   unreachable.

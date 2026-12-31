@@ -6,6 +6,9 @@ recommender. The ML is intentionally modest. The point of the project is the eng
 around it: reproducible, gated training; a versioned registry with safe promote/rollback;
 a typed, authenticated, observable serving API that degrades gracefully; and a frontend.
 
+**Live demo:** <https://modelhub-web-theta.vercel.app> · **API docs:**
+<https://modelhub-api-pi.vercel.app/docs>
+
 ```mermaid
 flowchart LR
   subgraph Training ["Training (CLI / CI)"]
@@ -41,9 +44,9 @@ flowchart LR
 | Safety | Promote/rollback load and verify the target before the alias moves. A tampered or missing artifact gets a 409 and production keeps serving. Artifacts built with a different scikit-learn minor version or request schema are refused at load. |
 | Resilience | If Postgres goes away, already-resolved aliases and already-verified keys keep working (and are counted). Unknown keys get 503, not 500. `/readyz` reports `degraded` instead of failing. Prediction logs go through a bounded queue that drops (and counts) rows rather than blocking requests. |
 | Ops | Prometheus metrics, a provisioned Grafana dashboard, OpenTelemetry tracing (OTLP/HTTP, Jaeger in compose), drift job (on demand, admin endpoint, daily cron), Alembic migrations, Dockerfile + docker-compose, GitHub Actions CI. |
-| Deployment | Free public demo prepared for Vercel ([docs/deploy.md](docs/deploy.md)): the API as a Python Function (pandas-free serving bundle, ~352 MB of 500 MB), Neon Postgres, a private Vercel Blob store for artifacts, Postgres-backed per-visitor rate limits, daily cron. An always-on Fly.io/Docker path is also configured. Neither is deployed yet. |
-| Web | Next.js 16 + React 19 + Tailwind 4 + TypeScript: model catalog, version comparison, interactive forms for both models with explanations, monitoring view. |
-| Quality | 108 pytest tests (unit + integration; SQLite locally, Postgres 18 for the full run and in CI), 92% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `pip-audit`, `npm audit`. |
+| Deployment | Free public demo live on Vercel since 2026-11-28 ([docs/deploy.md](docs/deploy.md)): the API as a Python Function (pandas-free serving bundle, ~352 MB of 500 MB), Neon Postgres, a private Vercel Blob store for artifacts, Postgres-backed per-visitor rate limits, daily cron. An always-on Fly.io/Docker path is also configured, but not deployed. |
+| Web | Next.js 16 + React 19 + Tailwind 4 + TypeScript: model catalog, version comparison, interactive forms for both models with explanations, monitoring view. Registry pages are prerendered and refreshed in the background, so a visitor never waits for a cold API ([First visit](#first-visit-on-a-cold-demo)). |
+| Quality | 111 pytest tests (unit + integration; SQLite locally, Postgres 18 for the full run and in CI), 92% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `pip-audit`, `npm audit`. |
 
 ## The two tenants
 
@@ -240,13 +243,52 @@ A web job runs `npm ci`, ESLint, `tsc`, `next build` and `npm audit`.
 
 ## Hosting
 
-The free demo path is all Vercel ([docs/deploy.md](docs/deploy.md)): Next.js, a Python
-Function serving the API, Neon Postgres, and Vercel Blob. Cold starts are not zero. A new
-instance imports scikit-learn (~1.2 s locally) and fetches the artifacts once. Unlike
-Render's free tier, though, nothing has to boot a container or reinstall packages.
-[docs/hosting.md](docs/hosting.md) compares this with an always-on Fly.io machine (no cold
-starts, a few dollars a month, Prometheus/Grafana), which is also configured. Neither is
-deployed.
+The free demo is all Vercel ([docs/deploy.md](docs/deploy.md)): Next.js, a Python Function
+serving the API, Neon Postgres, and Vercel Blob. Unlike Render's free tier, nothing has to
+boot a container or reinstall packages, but cold starts are not zero; the next section is
+about keeping them away from the visitor. [docs/hosting.md](docs/hosting.md) compares this
+with an always-on Fly.io machine (no cold starts, a few dollars a month,
+Prometheus/Grafana), which is configured but not deployed.
+
+### First visit on a cold demo
+
+On the free tier the functions go cold and the database suspends when nobody is visiting,
+and the first visitor after that is usually the only one who matters: someone following a
+link from a resume. Measured on the hosted demo on 2026-12-30, that first visit took
+**11.3 s** (one sample; the next three took 0.5 s). The page was rendered per request and
+waited for the API, and a new API instance imported scikit-learn and downloaded, verified
+and loaded both production models before answering anything, even the catalog.
+
+Two changes take that wait out of page loads:
+
+* **The API starts lazily in serverless mode.** A new instance answers registry reads
+  straight away. A model is loaded on its first prediction, or ahead of it through
+  `POST /warm`. scikit-learn is imported when a model is loaded, not when the app is;
+  `tests/unit/test_cold_start.py` fails if that regresses. Containers still preload at
+  startup, where there is no visitor waiting.
+* **Registry pages are prerendered** (catalog, model pages, both prediction forms) and
+  refreshed in the background every 5 minutes. They are served from the CDN without
+  calling the API. If a refresh fails, the last good page stays; an "API unavailable" page
+  is never cached at runtime. When a visitor arrives, the page sends one background
+  `POST /api/warm`, so the model loads while they read and fill in the form. Monitoring is
+  the one live page; it shows its frame immediately and streams the numbers in.
+
+The trade-off: after a promote or rollback, the web pages can show the old version's
+metrics and form choices for up to 5 minutes. Predictions always use the current alias,
+and a value the new version doesn't accept is rejected with a clear 422.
+
+Measured locally on 2026-12-30 (dev venv, SQLite, `next start`; no network, so these show
+the work removed, not Vercel's latency):
+
+| | Before | After |
+|---|---|---|
+| `import modelhub.serving.app` | 1.9 s (scikit-learn 0.9 s) | 0.45 s |
+| New process, serverless mode, to first `GET /models` answer (4 runs) | 2.0–5.8 s | 0.44–0.53 s |
+| Catalog, model and form pages through `next start` | rendered per request | under 10 ms from cache, also with the API stopped |
+| `POST /api/warm` on a cold API (loads both models) | n/a | 2.1 s, in the background |
+| First prediction after the warm-up, through the web proxy | n/a | 66 ms |
+
+The first-visit time on Vercel after this change has not been measured yet.
 
 ## Measured locally (Apple Silicon laptop, single uvicorn worker)
 
@@ -261,6 +303,9 @@ pandas), uvicorn `--lifespan off`, `MODELHUB_ENV=prod`, NullPool, DB rate limits
 see docs/deploy.md):
 * Runtime dependency bundle for Linux (manylinux, cp314): **352 MB** without pandas, 436 MB
   with it (Vercel's limit is 500 MB).
+  These two were measured before the lazy start described under
+  [First visit](#first-visit-on-a-cold-demo), when a new instance imported scikit-learn
+  and loaded both models up front:
 * `import index` (builds the app): 1.2–1.3 s once bytecode is cached; 12.4 s the very first
   time.
 * First request on a fresh process (creates keys, resolves aliases, loads both models): 0.29 s.
@@ -273,14 +318,18 @@ see docs/deploy.md):
 
 ## Limitations (honest list)
 
-* **Nothing is deployed.** The Vercel setup was simulated locally (see above), not run on
-  Vercel. Real cold starts, Neon wake-ups and Blob latency are unmeasured, and the Blob
-  backend was tested against a fake SDK client, not a real store.
+* **The hosted demo is free-tier serverless.** Functions go cold and the database suspends
+  when idle. Page loads no longer wait for that (see
+  [First visit](#first-visit-on-a-cold-demo)), but a prediction sent before the background
+  warm-up has finished still pays for the model load, and the monitoring page waits for
+  the API. Cold-start time on Vercel has one measurement, taken before the lazy start;
+  Neon wake-up and Blob latency have not been measured separately. In the test suite the
+  Blob backend runs against a fake SDK client; the real store is only exercised by the
+  deployed demo.
 * **Docker/compose and the Fly start script were not run.** The Docker daemon wasn't
   available on the dev machine. The Dockerfiles, compose file, the root→uid 10001 volume
   `chown` in `deploy/start.sh`, Grafana provisioning and Prometheus config are written but
   unverified. Everything else was run locally against Postgres 14/18 and SQLite.
-* **CI has not run on GitHub** (no remote).
 * **Tiny datasets** (201 cars, 220 schools): metrics carry wide uncertainty. The car test
   set is 39 rows, and generalization to unseen manufacturers is much worse than the
   headline.
