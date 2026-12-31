@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is gitignored.
+kube_context = "orbstack"        # or kind-modelhub, your EKS/GKE context...
+image_tag    = "0.1.0"

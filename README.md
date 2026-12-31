@@ -39,14 +39,15 @@ flowchart LR
 |---|---|
 | Training | Config-driven pipelines (`configs/*.yaml`), fixed seeds, pandera validation of raw CSVs, train/test split grouped on exact-duplicate rows, 5-fold CV, baselines, a held-out-manufacturer stress test, and a metric gate (NaN fails). Any library warning during training is an error. |
 | Registry | Self-built on Postgres (SQLAlchemy 2). Each version stores metrics, params, data SHA-256, git SHA, feature spec, drift reference profile, library versions and a fingerprint of the request/response schema. `production`/`staging` aliases move through an append-only event log. Rollback replays it as a stack, alias moves are compare-and-swap (plus `FOR UPDATE` on Postgres), and no-op promotes are rejected. |
-| Artifacts | [skops](https://skops.readthedocs.io) files stored under their own SHA-256 (`sha256/<digest>/model.skops`). Each load reads the bytes once, checks the hash, scans the types against an allow-list, and deserializes those same bytes. |
+| Artifacts | [skops](https://skops.readthedocs.io) files stored under their own SHA-256 (`sha256/<digest>/model.skops`). Each load reads the bytes once, checks the hash, scans the types against an allow-list, and deserializes those same bytes. Three backends: a local folder, a private Vercel Blob store, and any S3-compatible bucket. |
 | Serving | FastAPI: `POST /models/{name}/versions/{version-or-alias}/predict` and `/predict/batch`, a Pydantic v2 schema per model plus per-version checks (e.g. categories unseen in training → 422), `?explain=true`, API keys (HMAC-SHA256 with a server-side pepper, `predict`/`admin` roles, 30 s cache, revocable), per-key token buckets, async prediction logging, `/healthz` + `/readyz`. |
 | Safety | Promote/rollback load and verify the target before the alias moves. A tampered or missing artifact gets a 409 and production keeps serving. Artifacts built with a different scikit-learn minor version or request schema are refused at load. |
 | Resilience | If Postgres goes away, already-resolved aliases and already-verified keys keep working (and are counted). Unknown keys get 503, not 500. `/readyz` reports `degraded` instead of failing. Prediction logs go through a bounded queue that drops (and counts) rows rather than blocking requests. |
 | Ops | Prometheus metrics, a provisioned Grafana dashboard, OpenTelemetry tracing (OTLP/HTTP, Jaeger in compose), drift job (on demand, admin endpoint, daily cron), Alembic migrations, Dockerfile + docker-compose, GitHub Actions CI. |
+| Kubernetes | A Helm chart and a Terraform module ([docs/kubernetes.md](docs/kubernetes.md)), run on a real cluster: stateless API pods behind an autoscaler, migrations that are safe to run from every replica at once, non-root pods admitted under the `restricted` Pod Security Standard. Restarting every pod under 30 requests/s failed **0 of 9,000 requests** over 4 runs; with the shutdown delay removed, 3–4% failed. |
 | Deployment | Free public demo live on Vercel since 2026-11-28 ([docs/deploy.md](docs/deploy.md)): the API as a Python Function (pandas-free serving bundle, ~352 MB of 500 MB), Neon Postgres, a private Vercel Blob store for artifacts, Postgres-backed per-visitor rate limits, daily cron. An always-on Fly.io/Docker path is also configured, but not deployed. |
 | Web | Next.js 16 + React 19 + Tailwind 4 + TypeScript: model catalog, version comparison, interactive forms for both models with explanations, monitoring view. Registry pages are prerendered and refreshed in the background, so a visitor never waits for a cold API ([First visit](#first-visit-on-a-cold-demo)). |
-| Quality | 111 pytest tests (unit + integration; SQLite locally, Postgres 18 for the full run and in CI), 92% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `pip-audit`, `npm audit`. |
+| Quality | 124 pytest tests (unit + integration; SQLite locally, Postgres 18 and a real S3-compatible server for the full run and in CI), 93% line coverage, ruff, mypy, ESLint, TypeScript 7 `tsc`, `helm lint`, kubeconform, `shellcheck`, `pip-audit`, `npm audit`. |
 
 ## The two tenants
 
@@ -162,7 +163,7 @@ are two Vercel projects (API at the repo root, `web/`), plus Neon and a private 
 `modelhub db upgrade` and `modelhub train … --register --alias production` run from your
 machine against the production database and Blob store. Training never runs on Vercel.
 
-### Docker (one command; not run on my machine, see Limitations)
+### Docker
 
 ```bash
 docker compose up --build
@@ -173,6 +174,22 @@ docker compose run --rm drift        # drift job on demand
 
 On first start the API trains and registers both models (`modelhub bootstrap`), then
 serves. If bootstrap fails, the API still starts with whatever is loadable.
+
+The API image was built and run on its own (about 36 s from `docker run` to `/readyz` 200,
+including training both models; the server process runs as uid 10001). The full compose
+stack with the web app, Grafana, Prometheus and Jaeger has still not been run, see
+Limitations.
+
+### Kubernetes
+
+```bash
+make k8s-up IMAGE_TAG=dev     # build the image; install API x2, Postgres and an object store
+make k8s-test IMAGE_TAG=dev   # helm test, then restart every API pod under load
+```
+
+A Helm chart ([deploy/helm/modelhub](deploy/helm/modelhub)) and a Terraform module
+([deploy/terraform](deploy/terraform)). How it is put together, why, and what was measured:
+[docs/kubernetes.md](docs/kubernetes.md).
 
 ### Local (what I actually ran)
 
@@ -230,16 +247,23 @@ on predict and 409 on promote/rollback. A database outage without a cached answe
 
 ## CI
 
-`.github/workflows/ci.yml` (written, not yet run on GitHub because there is no remote):
+`.github/workflows/ci.yml` runs on every push to `main` and on pull requests:
 1. ruff, then mypy.
 2. **Train both models with warnings as errors.** Fail if any gated metric is non-finite,
    below its floor, or regresses vs `configs/reference_metrics.json` (R²/agreement: −0.02
    absolute; MAE/ratios: +5% relative).
-3. pytest against a Postgres 18 service, including a concurrent-promote test and
-   `alembic upgrade` + `check` (migrations match the models).
+3. pytest against a Postgres 18 service and a real S3-compatible server, including a
+   concurrent-promote test, six concurrent `db upgrade` processes on an empty database,
+   and `alembic upgrade` + `check` (migrations match the models).
 4. `pip-audit`.
 
 A web job runs `npm ci`, ESLint, `tsc`, `next build` and `npm audit`.
+
+A Kubernetes job lints the chart, validates every rendered manifest against the Kubernetes
+schemas, validates the Terraform module, builds the image, installs the chart on a kind
+cluster, runs `helm test`, and then restarts every API pod under load and fails if a
+single request fails. This job is new: I ran its steps by hand on a local cluster, and it
+has not run on GitHub yet.
 
 ## Hosting
 
@@ -326,10 +350,13 @@ see docs/deploy.md):
   Neon wake-up and Blob latency have not been measured separately. In the test suite the
   Blob backend runs against a fake SDK client; the real store is only exercised by the
   deployed demo.
-* **Docker/compose and the Fly start script were not run.** The Docker daemon wasn't
-  available on the dev machine. The Dockerfiles, compose file, the root→uid 10001 volume
-  `chown` in `deploy/start.sh`, Grafana provisioning and Prometheus config are written but
-  unverified. Everything else was run locally against Postgres 14/18 and SQLite.
+* **The full compose stack and the Fly start path were not run.** The API image is built
+  and run, alone and on Kubernetes, and `deploy/start.sh` works as a non-root user. What
+  is still unverified: the compose file as a whole (web image, Grafana provisioning,
+  Prometheus config, Jaeger) and the root→uid 10001 volume `chown` that only Fly.io needs.
+* **Kubernetes was tested on one node.** See [docs/kubernetes.md](docs/kubernetes.md#not-verified)
+  for what was only rendered and schema-checked (network policies, ServiceMonitor,
+  Ingress) and what was never tried (real AWS S3, a managed cluster).
 * **Tiny datasets** (201 cars, 220 schools): metrics carry wide uncertainty. The car test
   set is 39 rows, and generalization to unseen manufacturers is much worse than the
   headline.
@@ -372,7 +399,10 @@ index.py, vercel.json    Vercel Python Function entrypoint + config (API project
 tests/unit, tests/integration
 web/                     Next.js app (separate Vercel project)
 deploy/                  fly.toml, start.sh, prometheus, grafana (dashboard JSON + provisioning)
-scripts/                 replicate_original.py, load_demo_traffic.py
+deploy/helm/modelhub/    Helm chart (API, autoscaler, jobs, optional demo Postgres + object store)
+deploy/terraform/        Terraform/OpenTofu module: namespace, secrets, Helm release
+scripts/                 replicate_original.py, load_demo_traffic.py, loadgen.py, k8s_rollout_check.sh
 docs/deploy.md           Vercel deployment (steps, env vars, limits)
 docs/hosting.md          hosting options compared; Fly.io alternative
+docs/kubernetes.md       Kubernetes design, decisions and measurements
 ```

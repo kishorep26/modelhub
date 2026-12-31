@@ -22,8 +22,22 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U modelhub" --health-interval 5s --health-retries 20
+      # A real S3-compatible server for the S3 artifact-store tests (an S3 gateway over a
+      # directory; the image configures itself from these variables).
+      objectstore:
+        image: versity/versitygw:v1.12.0
+        env:
+          ROOT_ACCESS_KEY: ci-access-key
+          ROOT_SECRET_KEY: ci-secret-key-0123456789
+          VGW_BACKEND: posix
+          VGW_BACKEND_ARG: /data
+        ports: ["7070:7070"]
+        options: --tmpfs /data
     env:
       MODELHUB_TEST_DATABASE_URL: postgresql+psycopg://modelhub:modelhub@localhost:5432/modelhub_test
+      MODELHUB_TEST_S3_ENDPOINT: http://localhost:7070
+      AWS_ACCESS_KEY_ID: ci-access-key
+      AWS_SECRET_ACCESS_KEY: ci-secret-key-0123456789
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -69,3 +83,58 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm audit --audit-level=low
+
+  kubernetes:
+    # Static checks of the chart and the Terraform module, then the real thing: build the
+    # image, install the chart on a throwaway kind cluster, run `helm test`, and restart
+    # every API pod under load to prove a rollout drops no requests.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+      CHART: deploy/helm/modelhub
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint the chart
+        run: helm lint "$CHART" -f "$CHART/ci/demo-values.yaml" --strict
+      - name: Validate every rendered manifest against the Kubernetes schemas
+        run: |
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP" kubeconform
+          helm template mh "$CHART" -f "$CHART/ci/demo-values.yaml" \
+            --set networkPolicy.enabled=true --set ingress.enabled=true \
+            | "$RUNNER_TEMP/kubeconform" -strict -summary
+          # The ServiceMonitor is a CRD (no bundled schema): just make sure it renders.
+          helm template mh "$CHART" -f "$CHART/ci/demo-values.yaml" \
+            --set metrics.serviceMonitor.enabled=true --show-only templates/servicemonitor.yaml
+      - name: Lint the shell scripts
+        run: shellcheck scripts/*.sh deploy/start.sh
+      - uses: opentofu/setup-opentofu@v2
+      - name: Validate the Terraform module
+        working-directory: deploy/terraform
+        run: tofu fmt -check -diff && tofu init -backend=false -input=false && tofu validate
+      - name: Build the image
+        run: docker build -t modelhub-api:ci .
+      - name: Create a kind cluster and load the image
+        run: |
+          kind create cluster --name modelhub --wait 120s
+          kind load docker-image modelhub-api:ci --name modelhub
+      - name: Install the chart (API x2, Postgres, object store, training job)
+        run: |
+          helm install mh "$CHART" -n modelhub --create-namespace \
+            -f "$CHART/ci/demo-values.yaml" --set image.tag=ci \
+            --set config.rateLimitPerMinute=10000000 --set config.rateLimitBurst=100000 \
+            --wait --timeout 10m
+      - name: Wait for the training job
+        run: kubectl -n modelhub wait --for=condition=complete job/mh-modelhub-bootstrap-1 --timeout=10m
+      - name: helm test (health, readiness, one prediction through the Service)
+        run: helm -n modelhub test mh
+      - name: No request may fail while every API pod is restarted
+        run: IMAGE=modelhub-api:ci scripts/k8s_rollout_check.sh
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n modelhub get pods,jobs,hpa,pdb -o wide || true
+          kubectl -n modelhub get events --sort-by=.lastTimestamp | tail -40 || true
+          kubectl -n modelhub logs -l app.kubernetes.io/component=api --all-containers --tail=60 || true
+          kubectl -n modelhub logs -l app.kubernetes.io/component=bootstrap --all-containers --tail=60 || true

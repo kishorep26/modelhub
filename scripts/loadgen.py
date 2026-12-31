@@ -7,7 +7,9 @@ away). The schedule is fixed in advance, so a slow response does not delay later
 and hide a stall.
 
 Environment: TARGET (base URL), API_KEY, RATE (requests/s, default 20), DURATION (s,
-default 60), MODEL_PATH and BODY (JSON) to change the request.
+default 60), MODEL_PATH and BODY (JSON) to change the request. In a cluster, pass the
+release's own key list as BOOTSTRAP_KEYS ("name:secret:role,...") with KEY_NAME to pick
+one, so the key comes from the Secret and never appears in a manifest.
 """
 
 import http.client
@@ -21,6 +23,16 @@ from urllib.parse import urlsplit
 
 TARGET = urlsplit(os.environ.get("TARGET", "http://localhost:8000"))
 API_KEY = os.environ.get("API_KEY", "")
+if not API_KEY and os.environ.get("BOOTSTRAP_KEYS"):
+    _wanted = os.environ.get("KEY_NAME", "loadtest")
+    API_KEY = next(
+        (
+            spec.split(":")[1]
+            for spec in os.environ["BOOTSTRAP_KEYS"].split(",")
+            if spec.split(":")[0] == _wanted
+        ),
+        "",
+    )
 RATE = float(os.environ.get("RATE", "20"))
 DURATION = float(os.environ.get("DURATION", "60"))
 PATH = os.environ.get("MODEL_PATH", "/models/school-recommender/versions/production/predict")

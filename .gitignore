@@ -19,3 +19,9 @@ build/
 .vercel
 .env*.local
 .env.vercel
+
+# Terraform / OpenTofu
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
