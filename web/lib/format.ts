@@ -17,7 +17,9 @@ export const KEY_METRICS: Record<string, { key: string; label: string; higherIsB
   {
     "car-price": [
       { key: "test_r2", label: "Test R²", higherIsBetter: true },
+      { key: "cv_by_make_r2_pooled", label: "R² on unseen makers", higherIsBetter: true },
       { key: "test_mae", label: "Test MAE ($)", higherIsBetter: false },
+      { key: "cv_by_make_mae", label: "MAE on unseen makers ($)", higherIsBetter: false },
       { key: "cv_r2_mean", label: "CV R² (mean)", higherIsBetter: true },
       { key: "baseline_ridge_test_r2", label: "Ridge baseline R²", higherIsBetter: true },
       { key: "baseline_dummy_median_test_mae", label: "Median baseline MAE", higherIsBetter: false },
@@ -30,6 +32,10 @@ export const KEY_METRICS: Record<string, { key: string; label: string; higherIsB
         label: "Random baseline agreement",
         higherIsBetter: true,
       },
-      { key: "grade_agreement_lift_vs_random", label: "Lift vs random", higherIsBetter: true },
+      {
+        key: "grade_agreement_lift_vs_majority",
+        label: "Lift vs majority baseline",
+        higherIsBetter: true,
+      },
     ],
   };

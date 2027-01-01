@@ -1,16 +1,34 @@
 import { Analytics } from "@vercel/analytics/next";
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import Link from "next/link";
+import { SiteFooter } from "@/components/site-footer";
 import { WarmApi } from "@/components/warm-api";
+import { PORTFOLIO_URL, SITE_URL, SOURCE_URL } from "@/lib/site";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: { default: "ModelHub", template: "%s · ModelHub" },
+  metadataBase: new URL(SITE_URL),
+  title: { default: "ModelHub", template: "%s, ModelHub" },
   description: "A small model training, registry and serving platform.",
+  applicationName: "ModelHub",
+  authors: [{ name: "Kishore Prashanth", url: PORTFOLIO_URL }],
+};
+
+export const viewport: Viewport = {
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#fafafa" },
+    { media: "(prefers-color-scheme: dark)", color: "#09090b" },
+  ],
 };
 
 // Server-only setting (no NEXT_PUBLIC_*): read when the layout renders on the server.
-const API_DOCS_URL = process.env.MODELHUB_API_DOCS_URL;
+const API_DOCS_URL = process.env.MODELHUB_API_DOCS_URL || "https://modelhub-api-pi.vercel.app";
+
+const OUTSIDE = [
+  { href: `${API_DOCS_URL}/docs`, label: "API docs" },
+  { href: SOURCE_URL, label: "Source code" },
+  { href: PORTFOLIO_URL, label: "Portfolio" },
+];
 
 const NAV = [
   { href: "/", label: "Catalog" },
@@ -37,14 +55,17 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
                 {n.label}
               </Link>
             ))}
-            {API_DOCS_URL ? (
-              <a href={`${API_DOCS_URL}/docs`} className="ml-auto text-sm text-zinc-500 hover:underline">
-                API docs
-              </a>
-            ) : null}
+            <div className="flex flex-wrap gap-x-4 gap-y-2 md:ml-auto">
+              {OUTSIDE.map((n) => (
+                <a key={n.href} href={n.href} className="text-sm text-zinc-500 hover:underline">
+                  {n.label}
+                </a>
+              ))}
+            </div>
           </nav>
         </header>
         <main className="mx-auto max-w-6xl px-4 py-8">{children}</main>
+        <SiteFooter />
         <WarmApi />
         <Analytics />
       </body>

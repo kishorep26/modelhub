@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { ApiError, registryRead } from "@/lib/api";
 import { ApiUnavailable, Bar, Badge, Card, PageTitle } from "@/components/ui";
 import { label, num, shortSha } from "@/lib/format";
+import { pageMetadata } from "@/lib/site";
 import type { AliasEvent, ModelSummary, VersionDetail, VersionSummary } from "@/lib/types";
 import { VersionCompare } from "./compare";
 
@@ -28,7 +29,12 @@ async function optional<T>(read: Promise<T | null>): Promise<T | null> {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  return { title: (await params).name };
+  const { name } = await params;
+  return pageMetadata(
+    name,
+    `Versions, held-out metrics, evaluation notes and alias history of the ${name} model.`,
+    `/models/${encodeURIComponent(name)}`,
+  );
 }
 
 export default async function ModelPage({ params }: Props) {
@@ -51,7 +57,7 @@ export default async function ModelPage({ params }: Props) {
 
   return (
     <>
-      <PageTitle title={name} subtitle={`${versions.length} registered version(s)`} />
+      <PageTitle title={name} subtitle={`${versions.length} registered ${versions.length === 1 ? "version" : "versions"}`} />
 
       <Card className="overflow-x-auto">
         <h2 className="mb-3 font-medium">Versions</h2>
@@ -87,10 +93,6 @@ export default async function ModelPage({ params }: Props) {
             ))}
           </tbody>
         </table>
-        <p className="mt-3 text-xs text-zinc-500">
-          Promote / roll back with an admin key: <code className="font-mono">POST /models/{name}/aliases/production</code>{" "}
-          or <code className="font-mono">modelhub promote {name} &lt;version&gt;</code>.
-        </p>
       </Card>
 
       <div className="mt-4">

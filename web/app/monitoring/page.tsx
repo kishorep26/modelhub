@@ -1,11 +1,18 @@
-import type { Metadata } from "next";
 import { connection } from "next/server";
 import { ApiUnavailable, Badge, Card, PageTitle } from "@/components/ui";
 import { tryApi } from "@/lib/api";
 import { label, num } from "@/lib/format";
+import { pageMetadata } from "@/lib/site";
 import type { DriftReport, MonitoringSummary } from "@/lib/types";
 
-export const metadata: Metadata = { title: "Monitoring" };
+export const metadata = pageMetadata(
+  "Monitoring",
+  "Requests, errors, latency and data drift for both models over the last 24 hours, read from the prediction log.",
+  "/monitoring",
+);
+
+/** With fewer requests than this, p50 and p95 say nothing about the service. */
+const MIN_FOR_PERCENTILES = 20;
 
 const MODELS = ["car-price", "school-recommender"];
 
@@ -50,7 +57,7 @@ export default async function MonitoringPage() {
     <>
       <PageTitle
         title="Monitoring"
-        subtitle="Last 24 hours, from the prediction log in Postgres. Live latency and throughput dashboards are in Grafana (Prometheus metrics at /metrics)."
+        subtitle="Last 24 hours, from the prediction log in Postgres."
       />
       <div className="grid gap-4 md:grid-cols-2">
         {MODELS.map((name, idx) => {
@@ -70,14 +77,25 @@ export default async function MonitoringPage() {
                       <dt className="text-xs text-zinc-500">Error rate</dt>
                       <dd className="font-mono">{(m.error_rate * 100).toFixed(1)}%</dd>
                     </div>
-                    <div>
-                      <dt className="text-xs text-zinc-500">p50</dt>
-                      <dd className="font-mono">{m.p50_latency_ms ?? "-"} ms</dd>
-                    </div>
-                    <div>
-                      <dt className="text-xs text-zinc-500">p95</dt>
-                      <dd className="font-mono">{m.p95_latency_ms ?? "-"} ms</dd>
-                    </div>
+                    {m.requests >= MIN_FOR_PERCENTILES ? (
+                      <>
+                        <div>
+                          <dt className="text-xs text-zinc-500">p50</dt>
+                          <dd className="font-mono">{m.p50_latency_ms ?? "-"} ms</dd>
+                        </div>
+                        <div>
+                          <dt className="text-xs text-zinc-500">p95</dt>
+                          <dd className="font-mono">{m.p95_latency_ms ?? "-"} ms</dd>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="col-span-2">
+                        <dt className="text-xs text-zinc-500">p50 and p95</dt>
+                        <dd className="text-zinc-500">
+                          shown from {MIN_FOR_PERCENTILES} requests
+                        </dd>
+                      </div>
+                    )}
                   </dl>
                   <p className="mt-2 text-xs text-zinc-500">
                     By version:{" "}
@@ -121,9 +139,7 @@ export default async function MonitoringPage() {
                   )}
                 </>
               ) : (
-                <p className="text-sm text-zinc-500">
-                  No drift report yet. Run <code className="font-mono">modelhub drift --model {name}</code>.
-                </p>
+                <p className="text-sm text-zinc-500">No drift report yet.</p>
               )}
             </Card>
           );

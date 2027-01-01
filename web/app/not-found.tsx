@@ -1,4 +1,10 @@
+import type { Metadata } from "next";
 import Link from "next/link";
+
+export const metadata: Metadata = {
+  title: "Page not found",
+  description: "This address does not exist on the ModelHub site.",
+};
 
 export default function NotFound() {
   return (

@@ -13,6 +13,8 @@ export function VersionCompare({ model, versions }: { model: string; versions: V
   const keys = KEY_METRICS[model] ?? [];
   const extra = Object.keys(vb?.metrics ?? {}).filter((k) => !keys.some((m) => m.key === k));
 
+  const single = versions.length < 2;
+
   const select = (value: number, onChange: (n: number) => void, id: string) => (
     <select
       id={id}
@@ -32,20 +34,24 @@ export function VersionCompare({ model, versions }: { model: string; versions: V
   return (
     <Card className="overflow-x-auto">
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="mr-2 font-medium">Compare versions</h2>
-        <label htmlFor="cmp-a" className="sr-only">Baseline version</label>
-        {select(a, setA, "cmp-a")}
-        <span className="text-sm text-zinc-500">vs</span>
-        <label htmlFor="cmp-b" className="sr-only">Candidate version</label>
-        {select(b, setB, "cmp-b")}
+        <h2 className="mr-2 font-medium">{single ? "Metrics" : "Compare versions"}</h2>
+        {single ? null : (
+          <>
+            <label htmlFor="cmp-a" className="sr-only">Baseline version</label>
+            {select(a, setA, "cmp-a")}
+            <span className="text-sm text-zinc-500">vs</span>
+            <label htmlFor="cmp-b" className="sr-only">Candidate version</label>
+            {select(b, setB, "cmp-b")}
+          </>
+        )}
       </div>
       <table className="w-full text-left text-sm">
         <thead className="text-xs text-zinc-500">
           <tr>
             <th className="py-1 pr-4">Metric</th>
-            <th className="pr-4 text-right">v{a}</th>
+            {single ? null : <th className="pr-4 text-right">v{a}</th>}
             <th className="pr-4 text-right">v{b}</th>
-            <th className="text-right">Δ</th>
+            {single ? null : <th className="text-right">Δ</th>}
           </tr>
         </thead>
         <tbody className="font-mono">
@@ -59,13 +65,15 @@ export function VersionCompare({ model, versions }: { model: string; versions: V
               return (
                 <tr key={k.key} className={`border-t border-zinc-100 dark:border-zinc-800 ${minor ? "text-xs text-zinc-500" : ""}`}>
                   <td className="py-1 pr-4 font-sans">{k.label}</td>
-                  <td className="pr-4 text-right">{x === undefined ? "—" : num(x)}</td>
+                  {single ? null : <td className="pr-4 text-right">{x === undefined ? "—" : num(x)}</td>}
                   <td className="pr-4 text-right">{y === undefined ? "—" : num(y)}</td>
-                  <td
-                    className={`text-right ${minor || better === null ? "" : better ? "text-emerald-600" : "text-rose-600"}`}
-                  >
-                    {delta === undefined ? "—" : `${delta > 0 ? "+" : ""}${num(delta)}`}
-                  </td>
+                  {single ? null : (
+                    <td
+                      className={`text-right ${minor || better === null ? "" : better ? "text-emerald-600" : "text-rose-600"}`}
+                    >
+                      {delta === undefined ? "—" : `${delta > 0 ? "+" : ""}${num(delta)}`}
+                    </td>
+                  )}
                 </tr>
               );
             },

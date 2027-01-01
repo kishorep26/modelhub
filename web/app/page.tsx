@@ -2,7 +2,14 @@ import Link from "next/link";
 import { ApiUnavailable, Badge, Card, PageTitle } from "@/components/ui";
 import { registryRead } from "@/lib/api";
 import { KEY_METRICS, num } from "@/lib/format";
+import { pageMetadata } from "@/lib/site";
 import type { ModelSummary } from "@/lib/types";
+
+export const metadata = pageMetadata(
+  "ModelHub: small models, trained, versioned and served",
+  "A small model training, registry and serving platform. Two models, a car-price regressor and a school recommender, with their held-out metrics and live forms to try them.",
+  "/",
+);
 
 const TRY_LINK: Record<string, string> = {
   "car-price": "/predict/car-price",
@@ -47,10 +54,13 @@ export default async function CatalogPage() {
               <p className="mt-3 text-sm text-zinc-700 dark:text-zinc-300">{m.description}</p>
               {m.production_metrics ? (
                 <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
-                  {(KEY_METRICS[m.name] ?? []).slice(0, 4).map((k) => (
+                  {(KEY_METRICS[m.name] ?? [])
+                    .filter((k) => m.production_metrics?.[k.key] !== undefined)
+                    .slice(0, 4)
+                    .map((k) => (
                     <div key={k.key}>
                       <dt className="text-xs text-zinc-500">{k.label}</dt>
-                      <dd className="font-mono">{num(m.production_metrics?.[k.key] ?? NaN)}</dd>
+                      <dd className="font-mono">{num(m.production_metrics![k.key]!)}</dd>
                     </div>
                   ))}
                 </dl>
